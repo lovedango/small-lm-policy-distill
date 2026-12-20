@@ -1,0 +1,2 @@
+run_id,stage,group,loss_type,seed,dataset,gen_tokens,teacher_fwd_tokens,sup_tokens,opt_steps,peak_vram_gb,gpu_seconds,gpu_model
+s1_A_fkl_synth_s42_20261221,stage1_distill,A,forward_kl,42,synth_v2,0,0,0,0,0.0,0.0,NVIDIA L40S 48GB

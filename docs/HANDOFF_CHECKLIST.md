@@ -1,0 +1,24 @@
+# 甲乙交接与小试 Go/No-Go 门控清单（对齐 V2 方案）
+
+> 每次跨阶段交接前，甲乙双方共同核对以下打勾项，并把通过记录附在 PR 描述中。
+
+## 阶段 0：开工契约核对
+- [x] 甲提交 `data/samples/sample_12.jsonl` 12 道样题及模板隔离生成器 `src/data/generate_synth.py`。
+- [x] 甲提交 `src/eval/score.py` 及 6 类对抗单元测试（`tests/test_score.py`），`pytest` 100% 通过。
+- [x] 乙提交师生词表校验脚本 `src/train/verify_vocab.py`（本机 `--mock` 已通过；上云端 L40S 后执行真模型 `Qwen2.5-7B-Instruct` vs `Qwen2.5-1.5B-Instruct` 复验）。
+- [x] 乙提交分块 KL 核心 `src/train/losses.py` 与端到端冒烟入口 `src/train/smoke_distill.py`（本机 `--mock` 已完整串通 `采样 → 教师打分 → 分块 KL 更新 → 导出 predictions.jsonl & cost.csv → score.py 验收`）。
+- [x] 搭建一键安全同步云端脚本（`scripts/sync_github.py` / `sync_to_github.bat`）与 GitHub Actions CI（`.github/workflows/ci.yml`）。
+
+## 阶段 1：小试校准（64–128 题）定量 Go/No-Go 门控
+- [ ] **教师能力**：合成小试题 `Final-Acc >= 85%`，截断率 `<= 3%`。
+- [ ] **学生区分度**：初始学生 `Final-Acc` 落在 **25%–65%**（无天花板/地板效应）。
+- [ ] **教师错误前缀行为审计**：64 题 `bad_prefix` 下，教师 `Final-Acc >= 70%` 且 `Error-Prop <= 20%`；若未达标，调整 `prefix_mode` 或系统提示重测。
+- [ ] **评分器人工抽检**：30 题人工抽检与 `score.py` 自动判定一致率 `>= 98%`。
+- [ ] **显存与预算闭环**：C 组在线流程连续 10 步无 OOM，峰值显存 `<= 42 GB`，`cost.csv` 6 个核心指标齐全。
+
+## 阶段 2：数据与配置冻结（看正式测试集前必做）
+- [ ] 甲运行 `python scripts/make_manifest.py --dir data/frozen --out data/frozen/manifest.json` 冻结全部正式题库与 RLVR 模板隔离集。
+- [ ] 双方冻结 `configs/base.yaml` 中的 `target_supervised_tokens`、`max_new_tokens_*`、`prefix_mode` 与 3 个预注册种子（`42, 123, 2026`）。
+
+## 每次 `git push` 前强制动作
+- [ ] 运行 `python scripts/check_repo.py`，显示 `[PASS]` 后再推送至 GitHub。

@@ -1,0 +1,35 @@
+# Immutable per-run metadata delivered by 乙 alongside every checkpoint & predictions.jsonl.
+# Naming convention for run_id: {stage}_{group}_{loss}_{dataset}_s{seed}_{YYYYMMDD}
+
+run_id: "s1_Bdiv_fkl_synth_s42_20261221"
+stage: "stage1_distill"             # stage1_distill | stage2_rlvr
+group: "B_div"                      # U | SFT | A | B | B_div | C
+loss_type: "forward_kl"             # sft | forward_kl | reverse_kl | jsd
+seed: 42
+dataset_version: "synth_v2_frozen"
+dataset_manifest_sha256: "<fill_from_data/frozen/manifest.json>"
+
+git_commit_sha: "<fill_from_git_rev-parse_HEAD>"
+teacher_model_id: "Qwen/Qwen2.5-7B-Instruct"
+student_base_model_id: "Qwen/Qwen2.5-1.5B-Instruct"
+init_checkpoint_path: "Qwen/Qwen2.5-1.5B-Instruct"  # Must match across Stage-1 routes
+
+trajectory_protocol:
+  source: "initial_student_offline" # teacher_offline | initial_student_offline | online_student
+  unique_trajectories_per_question: 4
+  refresh_interval_steps: 0         # 0 for offline; >0 for online group C
+  trajectory_file_sha256: "<fill_hash>"
+
+training:
+  temperature: 1.0
+  kl_weight_lambda: 1.0
+  learning_rate: 2.0e-5
+  max_new_tokens: 320
+  target_supervised_tokens: 0       # Frozen after pilot
+  actual_supervised_tokens: 0       # Recorded after run finishes
+  optimizer_steps: 0
+
+artifacts:
+  lora_adapter_dir: "outputs/s1_Bdiv_fkl_synth_s42_20261221/adapter"
+  predictions_path: "outputs/s1_Bdiv_fkl_synth_s42_20261221/predictions.jsonl"
+  load_command: "python -m src.eval.run_eval --run-yaml configs/runs/s1_Bdiv_fkl_synth_s42_20261221.yaml"

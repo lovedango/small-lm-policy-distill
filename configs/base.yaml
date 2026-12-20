@@ -1,0 +1,43 @@
+# Shared baseline configuration across all distillation & evaluation runs.
+# Never hardcode these values inside Python scripts!
+
+project:
+  name: "small-lm-policy-distill"
+  version: "v2.0"
+
+models:
+  teacher_id: "Qwen/Qwen2.5-7B-Instruct"
+  student_id: "Qwen/Qwen2.5-1.5B-Instruct"
+  dtype: "bfloat16"
+  verify_vocab_match: true
+
+seeds:
+  preregistered_main: [42, 123, 2026]
+  pilot_seed: 42
+
+prompting:
+  prefix_mode: "assistant_prefill"  # Choices after pilot Go/No-Go: assistant_prefill | user_draft
+  system_prompt: >-
+    Solve the arithmetic problem step by step. If an earlier step contains a calculation error,
+    explicitly correct it using "Correction: <correct intermediate value>" before continuing.
+    End your final answer with \boxed{<number>}.
+  max_new_tokens_synth: 320
+  max_new_tokens_public: 512
+
+distillation:
+  loss_type: "forward_kl"           # Choices: sft | forward_kl | reverse_kl | jsd
+  temperature: 1.0
+  kl_weight_lambda: 1.0             # L = (1 - lambda) * CE + lambda * T^2 * D(p_t^T || p_s^T)
+  chunk_size_tokens: 64             # Chunked KL over sequence length to prevent 48GB VRAM OOM
+  target_supervised_tokens: 0       # Fill exact integer after pilot calibration, then freeze
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+paths:
+  frozen_data_dir: "data/frozen"
+  output_root: "outputs"            # Gitignored; store checkpoints & raw predictions here
+  results_tables_dir: "results/tables"

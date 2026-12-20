@@ -1,0 +1,12 @@
+{
+  "dataset_version": "synth_v2_example",
+  "created_utc": "2026-12-20T00:00:00Z",
+  "files": [
+    {
+      "path": "data/samples/sample_12_schema.jsonl",
+      "size_bytes": 0,
+      "num_lines": 3,
+      "sha256": "<run scripts/make_manifest.py to populate>"
+    }
+  ]
+}

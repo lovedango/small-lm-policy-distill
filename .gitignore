@@ -1,0 +1,69 @@
+# ============================
+# 1. Secrets & Local Env (NEVER PUSH!)
+# ============================
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*secret*
+*credential*
+local_notes/
+
+# ============================
+# 2. Model Weights, Checkpoints & Large Outputs
+# ============================
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.gguf
+*.h5
+checkpoints/
+outputs/
+runs/
+wandb/
+tensorboard/
+mlruns/
+*.tar
+*.tar.gz
+*.zip
+*.7z
+
+# ============================
+# 3. Large Raw Data & Prediction Dumps
+# (Only small samples & frozen manifests/tables belong in Git)
+# ============================
+data/raw/*
+!data/raw/.gitkeep
+data/cache/
+predictions/
+trajectories/
+*.parquet
+*.arrow
+*.feather
+
+# ============================
+# 4. Python, IDE & OS Clutter
+# ============================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+*.egg-info/
+dist/
+build/
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log
