@@ -10,15 +10,18 @@
 - [x] 搭建一键安全同步云端脚本（`scripts/sync_github.py` / `sync_to_github.bat`）与 GitHub Actions CI（`.github/workflows/ci.yml`）。
 
 ## 阶段 1：小试校准（64–128 题）定量 Go/No-Go 门控
-- [ ] **教师能力**：合成小试题 `Final-Acc >= 85%`，截断率 `<= 3%`。
-- [ ] **学生区分度**：初始学生 `Final-Acc` 落在 **25%–65%**（无天花板/地板效应）。
-- [ ] **教师错误前缀行为审计**：64 题 `bad_prefix` 下，教师 `Final-Acc >= 70%` 且 `Error-Prop <= 20%`；若未达标，调整 `prefix_mode` 或系统提示重测。
+- [x] 已完成公开基准加载器 `src/data/load_public.py`（SVAMP / GSM8K + 256 题公开 `bad_prefix` 构造）。
+- [x] 已完成小试自动门控脚本 `src/eval/pilot_audit.py` 与配对统计检验 `src/eval/stats.py`（McNemar + 10,000 次分层 bootstrap）。
+- [x] 已完成阶段 1 离线采样器 `src/train/generate_trajectories.py`、五路线蒸馏主程序 `src/train/run_distill.py` 及云端实操手册 `docs/CLOUD_RUNBOOK.md`。
+- [ ] **教师能力**（上云端 L40S 实跑）：合成小试题 `Final-Acc >= 85%`，截断率 `<= 3%`。
+- [ ] **学生区分度**（上云端 L40S 实跑）：初始学生 `Final-Acc` 落在 **25%–65%**（无天花板/地板效应）。
+- [ ] **教师错误前缀行为审计**（上云端 L40S 实跑）：64 题 `bad_prefix` 下，教师 `Final-Acc >= 70%` 且 `Error-Prop <= 20%`。
 - [ ] **评分器人工抽检**：30 题人工抽检与 `score.py` 自动判定一致率 `>= 98%`。
 - [ ] **显存与预算闭环**：C 组在线流程连续 10 步无 OOM，峰值显存 `<= 42 GB`，`cost.csv` 6 个核心指标齐全。
 
 ## 阶段 2：数据与配置冻结（看正式测试集前必做）
-- [ ] 甲运行 `python scripts/make_manifest.py --dir data/frozen --out data/frozen/manifest.json` 冻结全部正式题库与 RLVR 模板隔离集。
-- [ ] 双方冻结 `configs/base.yaml` 中的 `target_supervised_tokens`、`max_new_tokens_*`、`prefix_mode` 与 3 个预注册种子（`42, 123, 2026`）。
+- [x] 甲已按固定种子 `42` 生成并冻结正式合成题库 `data/frozen/synth_v2/` 及 SHA-256 清单 `data/frozen/synth_v2/manifest.json`。
+- [ ] 双方在小试 Go 后冻结 `configs/base.yaml` 中的 `target_supervised_tokens`、`max_new_tokens_*`、`prefix_mode` 与 3 个预注册种子（`42, 123, 2026`）。
 
 ## 每次 `git push` 前强制动作
 - [ ] 运行 `python scripts/check_repo.py`，显示 `[PASS]` 后再推送至 GitHub。

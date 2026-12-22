@@ -1,0 +1,36 @@
+{
+  "dataset_version": "synth_v2",
+  "created_utc": "2026-12-22T08:15:35Z",
+  "files": [
+    {
+      "path": "data/frozen/synth_v2/pilot.jsonl",
+      "size_bytes": 51649,
+      "num_lines": 192,
+      "sha256": "988e9f97ee0f52f3c6a118c714d2a4b9bedd551931b4d671cbe3c2aefff65336"
+    },
+    {
+      "path": "data/frozen/synth_v2/rlvr_train.jsonl",
+      "size_bytes": 267678,
+      "num_lines": 1024,
+      "sha256": "39f5a3d391e2acf1879b98833121659d705f71197c4886160d646e82be52fa4e"
+    },
+    {
+      "path": "data/frozen/synth_v2/test.jsonl",
+      "size_bytes": 418661,
+      "num_lines": 1536,
+      "sha256": "bfb5cb914dd53c9875ab40fe141e08f35dd804a03584ad747f996bd9579505b4"
+    },
+    {
+      "path": "data/frozen/synth_v2/train.jsonl",
+      "size_bytes": 256179,
+      "num_lines": 1024,
+      "sha256": "872c7da17d1b52d8e07e0e7da1450b45f6983495a188db9796a55a00f1fe0d5c"
+    },
+    {
+      "path": "data/frozen/synth_v2/valid.jsonl",
+      "size_bytes": 206731,
+      "num_lines": 768,
+      "sha256": "20120ac80e9e540353f14d448a55f22dce64d3f3ec849df820ac1fc2ad019505"
+    }
+  ]
+}
