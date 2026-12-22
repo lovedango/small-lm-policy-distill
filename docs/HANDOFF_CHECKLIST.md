@@ -21,6 +21,8 @@
 
 ## 阶段 2：数据与配置冻结（看正式测试集前必做）
 - [x] 甲已按固定种子 `42` 生成并冻结正式合成题库 `data/frozen/synth_v2/` 及 SHA-256 清单 `data/frozen/synth_v2/manifest.json`。
+- [x] 已完成第二阶段无 Critic 短程 RLVR 模块 `src/rlvr/run_rlvr.py`（Dr. GRPO / REINFORCE++ + 错题转对/遗忘分桶）。
+- [x] 已完成论文一键出表 `src/eval/build_paper_tables.py`（Markdown + IEEE LaTeX）与出图 `src/eval/plot_paper_figures.py`（300 DPI PNG + 矢量 PDF）。
 - [ ] 双方在小试 Go 后冻结 `configs/base.yaml` 中的 `target_supervised_tokens`、`max_new_tokens_*`、`prefix_mode` 与 3 个预注册种子（`42, 123, 2026`）。
 
 ## 每次 `git push` 前强制动作

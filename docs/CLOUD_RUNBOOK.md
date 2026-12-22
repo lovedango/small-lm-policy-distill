@@ -133,3 +133,53 @@ python scripts/sync_github.py -m "exp(s1): upload seed 42 run configs and summar
 ```
 
 > 关机释放 GPU 前，别忘了把 `outputs/` 下的 LoRA 权重与 `predictions.jsonl` 备份到网盘或 HuggingFace Hub！
+
+---
+
+## Step 7：第二阶段短程 RLVR（无 Critic Dr. GRPO，模板族隔离）
+
+从初始学生 `U` 及第一阶段各终点（`SFT / A / B / B_div / C`）出发，在同一模板族隔离题库 `rlvr_train.jsonl` 与相同 rollout 预算下运行：
+
+```bash
+# U 直接 RLVR 基线（不加载第一阶段 adapter）
+python -m src.rlvr.run_rlvr --mode hf \
+  --config configs/rlvr_drgrpo_template.yaml \
+  --base-config configs/base.yaml \
+  --algorithm dr_grpo --init-group U \
+  --rlvr-dataset data/frozen/synth_v2/rlvr_train.jsonl \
+  --eval-dataset data/frozen/synth_v2/test.jsonl \
+  --out-dir outputs/s2_U_drgrpo_s42 --seed 42
+
+# 从第一阶段各蒸馏终点出发（以 B_div 为例，其余替换 GROUP）
+for GROUP in SFT A B B_div C; do
+  python -m src.rlvr.run_rlvr --mode hf \
+    --config configs/rlvr_drgrpo_template.yaml \
+    --base-config configs/base.yaml \
+    --algorithm dr_grpo --init-group "$GROUP" \
+    --init-adapter "outputs/s1_${GROUP}_fkl_s42/adapter" \
+    --rlvr-dataset data/frozen/synth_v2/rlvr_train.jsonl \
+    --eval-dataset data/frozen/synth_v2/test.jsonl \
+    --out-dir "outputs/s2_${GROUP}_drgrpo_s42" --seed 42
+done
+```
+
+---
+
+## Step 8：一键生成 IEEE 论文主表（Markdown + LaTeX）与 300 DPI 高清配图
+
+将各组 3 种子的 `scored.jsonl`、`cost.csv` 和 `plasticity.json` 路径写入 `results/tables/runs_manifest.json` 后运行：
+
+```bash
+# 1. 一键生成 Table II (Markdown + IEEE LaTeX)、配对统计表、Table III 与 plot_data.json
+python -m src.eval.build_paper_tables \
+  --manifest results/tables/runs_manifest.json \
+  --out-dir results/tables
+
+# 2. 一键绘制 Fig. 2（错误前缀三层指标分解）与 Fig. 3（RLVR 可塑性 + 单卡 Pareto 前沿）
+python -m src.eval.plot_paper_figures \
+  --plot-data results/tables/plot_data.json \
+  --out-dir results/figures
+
+# 3. 一键安全同步论文表格与图表回 GitHub
+python scripts/sync_github.py -m "exp(paper): generate IEEE tables and 300-DPI figures"
+```
