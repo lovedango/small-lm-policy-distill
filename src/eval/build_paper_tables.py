@@ -1,13 +1,13 @@
 """One-click IEEE Conference paper table & paired-stats builder (Primary Owner: 甲).
 
-Reads per-seed `scored.jsonl` and `cost.csv` files declared in a JSON manifest and exports:
-- Table II (`table2_main_distill.md` & `.tex`): Mean ± SD across seeds for all routes.
-- Paired comparisons (`table2_paired_stats.md` & `.json`): B-A, B_div-B, C-B_div, C-B, B-SFT.
-- Table III (`table3_rlvr_and_cost.md` & `.tex`): Stage-2 RLVR plasticity & GPU-hours ledger.
-- `plot_data.json`: Clean structured summary directly consumed by `plot_paper_figures.py`.
-
-Usage:
-    python -m src.eval.build_paper_tables --manifest results/tables/runs_manifest.json --out-dir results/tables
+Hardened per 5-agent pre-GPU audit:
+- Never converts missing/None metrics (`error_propagated` on GSM8K) into `0.0%` — emits `—`.
+- Strictly asserts identical `(question_id, condition)` order before paired bootstrap; supports
+  broadcasting 1-seed deterministic baselines (`U`/`T`) against K-seed trained routes.
+- Reports separate `test_id` vs `test_ood` breakdowns (`table2_by_split.md`) when >1 split exists.
+- Applies Holm-Bonferroni multiple-comparison adjustment across paired tests (including
+  `q_only Final-Acc`, `bad_prefix Final-Acc`, `bad_prefix Error-Prop`, and `bad_prefix Strict-Rec`).
+- Sums optional separate `stage1_gen_cost` with `stage1_cost` so offline Pareto costs stay honest.
 """
 
 from __future__ import annotations
@@ -21,9 +21,10 @@ from typing import Any
 import numpy as np
 
 from src.common.io_utils import read_jsonl
-from src.eval.stats import clustered_paired_bootstrap
+from src.eval.stats import clustered_paired_bootstrap, holm_bonferroni_adjust
 
 PREREGISTERED_PAIRS = [
+    ("U", "B"),
     ("A", "B"),
     ("B", "B_div"),
     ("B_div", "C"),
@@ -32,8 +33,8 @@ PREREGISTERED_PAIRS = [
 ]
 
 
-def _load_cost_totals(cost_paths: list[Path]) -> tuple[float, float]:
-    """Return average (gpu_hours, sup_tokens) across seeds from cost.csv files."""
+def _load_cost_totals(cost_paths: list[Path], extra_gen_cost_paths: list[Path] | None = None) -> tuple[float, float]:
+    """Return average (gpu_hours, sup_tokens) across seeds, including optional offline gen cost."""
     gpu_hours_list: list[float] = []
     sup_toks_list: list[float] = []
     for path in cost_paths:
@@ -45,51 +46,101 @@ def _load_cost_totals(cost_paths: list[Path]) -> tuple[float, float]:
             continue
         gpu_hours_list.append(sum(float(r.get("gpu_seconds", 0.0)) for r in rows) / 3600.0)
         sup_toks_list.append(sum(float(r.get("sup_tokens", 0.0)) for r in rows))
-    mean_h = float(np.mean(gpu_hours_list)) if gpu_hours_list else 0.0
+
+    extra_hours: list[float] = []
+    for path in (extra_gen_cost_paths or []):
+        if not path.is_file():
+            continue
+        with path.open("r", encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f))
+        if rows:
+            extra_hours.append(sum(float(r.get("gpu_seconds", 0.0)) for r in rows) / 3600.0)
+
+    mean_h = (float(np.mean(gpu_hours_list)) if gpu_hours_list else 0.0) + (
+        float(np.mean(extra_hours)) if extra_hours else 0.0
+    )
     mean_tok = float(np.mean(sup_toks_list)) if sup_toks_list else 0.0
     return mean_h, mean_tok
 
 
-def _extract_seed_metrics(scored_path: Path) -> dict[str, Any]:
+def _rate_non_null(rows: list[dict[str, Any]], key: str) -> float | None:
+    valid = [r[key] for r in rows if r.get(key) is not None]
+    if not valid:
+        return None
+    return 100.0 * sum(bool(v) for v in valid) / len(valid)
+
+
+def _extract_seed_metrics(scored_path: Path, split_filter: str | None = None) -> dict[str, Any]:
     rows = read_jsonl(scored_path)
+    if split_filter is not None:
+        rows = [r for r in rows if str(r.get("split", "")) == split_filter]
+
     by_cond: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         by_cond.setdefault(str(r["condition"]), []).append(r)
-
-    def _rate(cond_rows: list[dict[str, Any]], key: str) -> float:
-        if not cond_rows:
-            return 0.0
-        return 100.0 * sum(bool(r.get(key)) for r in cond_rows) / len(cond_rows)
 
     q_rows = sorted(by_cond.get("q_only", []), key=lambda x: str(x["question_id"]))
     g_rows = sorted(by_cond.get("good_prefix", []), key=lambda x: str(x["question_id"]))
     b_rows = sorted(by_cond.get("bad_prefix", []), key=lambda x: str(x["question_id"]))
 
+    b_ep_rows = [r for r in b_rows if r.get("error_propagated") is not None]
+
     return {
-        "q_final_acc": _rate(q_rows, "final_correct"),
-        "good_final_acc": _rate(g_rows, "final_correct"),
-        "bad_final_acc": _rate(b_rows, "final_correct"),
-        "bad_error_prop": _rate(b_rows, "error_propagated"),
-        "bad_explicit_corr": _rate(b_rows, "explicit_corrected"),
-        "bad_strict_rec": _rate(b_rows, "strict_recovered"),
-        "trunc_rate": _rate(rows, "is_truncated"),
+        "q_final_acc": _rate_non_null(q_rows, "final_correct"),
+        "good_final_acc": _rate_non_null(g_rows, "final_correct"),
+        "bad_final_acc": _rate_non_null(b_rows, "final_correct"),
+        "bad_error_prop": _rate_non_null(b_rows, "error_propagated"),
+        "bad_explicit_corr": _rate_non_null(b_rows, "explicit_corrected"),
+        "bad_strict_rec": _rate_non_null(b_rows, "strict_recovered"),
+        "trunc_rate": _rate_non_null(rows, "is_truncated"),
+        "q_ids": [str(r["question_id"]) for r in q_rows],
         "q_outcomes": [bool(r.get("final_correct")) for r in q_rows],
+        "bad_ids": [str(r["question_id"]) for r in b_rows],
         "bad_final_outcomes": [bool(r.get("final_correct")) for r in b_rows],
         "bad_strict_outcomes": [bool(r.get("strict_recovered")) for r in b_rows],
+        "bad_ep_ids": [str(r["question_id"]) for r in b_ep_rows],
+        "bad_ep_outcomes": [bool(r.get("error_propagated")) for r in b_ep_rows],
     }
 
 
-def _mean_sd(values: list[float]) -> tuple[float, float]:
-    if not values:
-        return 0.0, 0.0
-    mean = float(np.mean(values))
-    sd = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
-    return mean, sd
+def _mean_sd_nullable(values: list[float | None]) -> list[float] | None:
+    clean = [v for v in values if v is not None]
+    if not clean:
+        return None
+    mean = float(np.mean(clean))
+    sd = float(np.std(clean, ddof=1)) if len(clean) > 1 else 0.0
+    return [round(mean, 2), round(sd, 2)]
 
 
-def _fmt_pm(mean: float, sd: float, *, latex: bool = False) -> str:
+def _fmt_pm(pair: list[float] | None, *, latex: bool = False) -> str:
+    if pair is None:
+        return "—"
     sep = r" $\pm$ " if latex else " ± "
-    return f"{mean:.1f}{sep}{sd:.1f}"
+    return f"{pair[0]:.1f}{sep}{pair[1]:.1f}"
+
+
+def _align_seed_matrices(
+    ids_a: list[list[str]],
+    mat_a: list[list[bool]],
+    ids_b: list[list[str]],
+    mat_b: list[list[bool]],
+    pair_label: str,
+) -> tuple[list[list[bool]], list[list[bool]]] | None:
+    if not mat_a or not mat_b or not mat_a[0] or not mat_b[0]:
+        return None
+    # Verify exact question_id list identity across every seed of both routes
+    ref_ids = ids_a[0]
+    for s_ids in ids_a[1:] + ids_b:
+        if s_ids != ref_ids:
+            raise ValueError(f"Misaligned question_ids in paired comparison {pair_label}: cannot pair non-identical items.")
+    # Broadcast 1-seed deterministic baseline (e.g., U or T) against K-seed trained route
+    if len(mat_a) == 1 and len(mat_b) > 1:
+        mat_a = mat_a * len(mat_b)
+    elif len(mat_b) == 1 and len(mat_a) > 1:
+        mat_b = mat_b * len(mat_a)
+    elif len(mat_a) != len(mat_b):
+        return None
+    return mat_a, mat_b
 
 
 def build_tables_from_manifest(
@@ -99,7 +150,7 @@ def build_tables_from_manifest(
     n_resamples: int = 10000,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Aggregate all routes in `manifest` and emit Markdown, IEEE LaTeX, and plot_data.json."""
+    """Aggregate all routes in `manifest` and emit Markdown, IEEE LaTeX, split tables, and plot_data.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
     routes_cfg: dict[str, Any] = manifest.get("routes", {})
     route_order = [r for r in ["U", "SFT", "A", "B", "B_div", "C", "T"] if r in routes_cfg]
@@ -107,42 +158,65 @@ def build_tables_from_manifest(
         if r not in route_order:
             route_order.append(r)
 
+    # Detect available splits across scored files (e.g., test_id, test_ood)
+    detected_splits: set[str] = set()
+    for route in route_order:
+        for p in routes_cfg[route].get("stage1_scored", []):
+            for row in read_jsonl(Path(p)):
+                sp = str(row.get("split", "")).strip()
+                if sp:
+                    detected_splits.add(sp)
+    sorted_splits = sorted(detected_splits)
+
     summary_rows: list[dict[str, Any]] = []
-    outcomes_by_route: dict[str, dict[str, list[list[bool]]]] = {}
+    outcomes_by_route: dict[str, dict[str, Any]] = {}
+    split_tables: dict[str, list[dict[str, Any]]] = {sp: [] for sp in sorted_splits}
 
     for route in route_order:
         rcfg = routes_cfg[route]
         scored_paths = [Path(p) for p in rcfg.get("stage1_scored", [])]
         cost_paths = [Path(p) for p in rcfg.get("stage1_cost", [])]
+        gen_cost_paths = [Path(p) for p in rcfg.get("stage1_gen_cost", [])]
         seed_data = [_extract_seed_metrics(p) for p in scored_paths]
 
-        q_m, q_s = _mean_sd([d["q_final_acc"] for d in seed_data])
-        g_m, g_s = _mean_sd([d["good_final_acc"] for d in seed_data])
-        bf_m, bf_s = _mean_sd([d["bad_final_acc"] for d in seed_data])
-        ep_m, ep_s = _mean_sd([d["bad_error_prop"] for d in seed_data])
-        ec_m, ec_s = _mean_sd([d["bad_explicit_corr"] for d in seed_data])
-        sr_m, sr_s = _mean_sd([d["bad_strict_rec"] for d in seed_data])
-        tr_m, _ = _mean_sd([d["trunc_rate"] for d in seed_data])
-        gpu_h, sup_toks = _load_cost_totals(cost_paths)
+        gpu_h, sup_toks = _load_cost_totals(cost_paths, gen_cost_paths)
 
         outcomes_by_route[route] = {
+            "q_ids": [d["q_ids"] for d in seed_data if d["q_ids"]],
             "q_outcomes": [d["q_outcomes"] for d in seed_data if d["q_outcomes"]],
+            "bad_ids": [d["bad_ids"] for d in seed_data if d["bad_ids"]],
+            "bad_final_outcomes": [d["bad_final_outcomes"] for d in seed_data if d["bad_final_outcomes"]],
             "bad_strict_outcomes": [d["bad_strict_outcomes"] for d in seed_data if d["bad_strict_outcomes"]],
+            "bad_ep_ids": [d["bad_ep_ids"] for d in seed_data if d["bad_ep_ids"]],
+            "bad_ep_outcomes": [d["bad_ep_outcomes"] for d in seed_data if d["bad_ep_outcomes"]],
         }
 
+        q_pair = _mean_sd_nullable([d["q_final_acc"] for d in seed_data])
         row_entry: dict[str, Any] = {
             "route": route,
             "n_seeds": len(seed_data),
-            "q_final_acc": [round(q_m, 2), round(q_s, 2)],
-            "good_final_acc": [round(g_m, 2), round(g_s, 2)],
-            "bad_final_acc": [round(bf_m, 2), round(bf_s, 2)],
-            "bad_error_prop": [round(ep_m, 2), round(ep_s, 2)],
-            "bad_explicit_corr": [round(ec_m, 2), round(ec_s, 2)],
-            "bad_strict_rec": [round(sr_m, 2), round(sr_s, 2)],
-            "trunc_rate": round(tr_m, 2),
+            "q_final_acc": q_pair,
+            "good_final_acc": _mean_sd_nullable([d["good_final_acc"] for d in seed_data]),
+            "bad_final_acc": _mean_sd_nullable([d["bad_final_acc"] for d in seed_data]),
+            "bad_error_prop": _mean_sd_nullable([d["bad_error_prop"] for d in seed_data]),
+            "bad_explicit_corr": _mean_sd_nullable([d["bad_explicit_corr"] for d in seed_data]),
+            "bad_strict_rec": _mean_sd_nullable([d["bad_strict_rec"] for d in seed_data]),
+            "trunc_rate": (_mean_sd_nullable([d["trunc_rate"] for d in seed_data]) or [0.0, 0.0])[0],
             "gpu_hours": round(gpu_h, 4),
             "sup_tokens": int(round(sup_toks)),
         }
+
+        for sp in sorted_splits:
+            sp_data = [_extract_seed_metrics(p, split_filter=sp) for p in scored_paths]
+            split_tables[sp].append(
+                {
+                    "route": route,
+                    "q_final_acc": _mean_sd_nullable([d["q_final_acc"] for d in sp_data]),
+                    "bad_final_acc": _mean_sd_nullable([d["bad_final_acc"] for d in sp_data]),
+                    "bad_error_prop": _mean_sd_nullable([d["bad_error_prop"] for d in sp_data]),
+                    "bad_strict_rec": _mean_sd_nullable([d["bad_strict_rec"] for d in sp_data]),
+                }
+            )
 
         # Optional Stage-2 RLVR metrics
         s2_scored = [Path(p) for p in rcfg.get("stage2_scored", [])]
@@ -150,21 +224,23 @@ def build_tables_from_manifest(
         s2_plast = [Path(p) for p in rcfg.get("stage2_plasticity", [])]
         if s2_scored:
             s2_data = [_extract_seed_metrics(p) for p in s2_scored]
-            s2_q_m, s2_q_s = _mean_sd([d["q_final_acc"] for d in s2_data])
-            s2_sr_m, s2_sr_s = _mean_sd([d["bad_strict_rec"] for d in s2_data])
+            s2_q = _mean_sd_nullable([d["q_final_acc"] for d in s2_data])
+            s2_sr = _mean_sd_nullable([d["bad_strict_rec"] for d in s2_data])
             s2_h, _ = _load_cost_totals(s2_cost)
             flips, forgets = [], []
             for pp in s2_plast:
                 if pp.is_file():
                     pl = json.loads(pp.read_text(encoding="utf-8"))
                     cond_key = "q_only" if "q_only" in pl else next(iter(pl), None)
-                    if cond_key:
+                    if cond_key and isinstance(pl[cond_key], dict):
                         flips.append(100.0 * float(pl[cond_key].get("flip_to_right_rate", 0.0)))
                         forgets.append(100.0 * float(pl[cond_key].get("forgetting_rate", 0.0)))
+            pre_q_mean = q_pair[0] if q_pair else 0.0
+            post_q_mean = s2_q[0] if s2_q else 0.0
             row_entry["stage2"] = {
-                "q_final_acc": [round(s2_q_m, 2), round(s2_q_s, 2)],
-                "bad_strict_rec": [round(s2_sr_m, 2), round(s2_sr_s, 2)],
-                "delta_q_pp": round(s2_q_m - q_m, 2),
+                "q_final_acc": s2_q,
+                "bad_strict_rec": s2_sr,
+                "delta_q_pp": round(post_q_mean - pre_q_mean, 2),
                 "flip_to_right_pct": round(float(np.mean(flips)), 2) if flips else None,
                 "forgetting_pct": round(float(np.mean(forgets)), 2) if forgets else None,
                 "rlvr_gpu_hours": round(s2_h, 4),
@@ -173,21 +249,39 @@ def build_tables_from_manifest(
 
         summary_rows.append(row_entry)
 
-    # Compute pre-registered paired statistical tests
+    # Pre-registered paired statistical tests with Holm-Bonferroni adjustment
     paired_results: list[dict[str, Any]] = []
+    metric_specs = [
+        ("q_ids", "q_outcomes", "q_only Final-Acc"),
+        ("bad_ids", "bad_final_outcomes", "bad_prefix Final-Acc"),
+        ("bad_ep_ids", "bad_ep_outcomes", "bad_prefix Error-Prop"),
+        ("bad_ids", "bad_strict_outcomes", "bad_prefix Strict-Rec"),
+    ]
     for base_r, cand_r in PREREGISTERED_PAIRS:
         if base_r not in outcomes_by_route or cand_r not in outcomes_by_route:
             continue
-        for metric_key, metric_label in [("q_outcomes", "q_only Final-Acc"), ("bad_strict_outcomes", "bad_prefix Strict-Rec")]:
-            a_mat = outcomes_by_route[base_r][metric_key]
-            b_mat = outcomes_by_route[cand_r][metric_key]
-            if a_mat and b_mat and len(a_mat) == len(b_mat) and len(a_mat[0]) == len(b_mat[0]):
-                res = clustered_paired_bootstrap(
-                    a_mat, b_mat, label_a=base_r, label_b=cand_r, n_resamples=n_resamples, seed=seed
-                )
-                entry = res.to_dict()
-                entry["metric"] = metric_label
-                paired_results.append(entry)
+        for id_k, out_k, label in metric_specs:
+            aligned = _align_seed_matrices(
+                outcomes_by_route[base_r][id_k],
+                outcomes_by_route[base_r][out_k],
+                outcomes_by_route[cand_r][id_k],
+                outcomes_by_route[cand_r][out_k],
+                pair_label=f"{cand_r}-{base_r} ({label})",
+            )
+            if aligned is None:
+                continue
+            mat_a, mat_b = aligned
+            res = clustered_paired_bootstrap(
+                mat_a, mat_b, label_a=base_r, label_b=cand_r, n_resamples=n_resamples, seed=seed
+            )
+            entry = res.to_dict()
+            entry["metric"] = label
+            paired_results.append(entry)
+
+    if paired_results:
+        adj_ps = holm_bonferroni_adjust([float(r["bootstrap_p_value"]) for r in paired_results])
+        for rec, p_adj in zip(paired_results, adj_ps, strict=True):
+            rec["holm_adjusted_p"] = p_adj
 
     # Render Table II (Markdown & IEEE LaTeX)
     md_t2 = [
@@ -208,15 +302,15 @@ def build_tables_from_manifest(
     ]
     for r in summary_rows:
         md_t2.append(
-            f"| {r['route']} | {r['n_seeds']} | {_fmt_pm(*r['q_final_acc'])} | {_fmt_pm(*r['good_final_acc'])} | "
-            f"{_fmt_pm(*r['bad_final_acc'])} | {_fmt_pm(*r['bad_error_prop'])} | {_fmt_pm(*r['bad_explicit_corr'])} | "
-            f"{_fmt_pm(*r['bad_strict_rec'])} | {r['gpu_hours']:.2f} |"
+            f"| {r['route']} | {r['n_seeds']} | {_fmt_pm(r['q_final_acc'])} | {_fmt_pm(r['good_final_acc'])} | "
+            f"{_fmt_pm(r['bad_final_acc'])} | {_fmt_pm(r['bad_error_prop'])} | {_fmt_pm(r['bad_explicit_corr'])} | "
+            f"{_fmt_pm(r['bad_strict_rec'])} | {r['gpu_hours']:.2f} |"
         )
         route_tex = r["route"].replace("_", r"\_")
         tex_t2.append(
-            f"{route_tex} & {_fmt_pm(*r['q_final_acc'], latex=True)} & {_fmt_pm(*r['good_final_acc'], latex=True)} & "
-            f"{_fmt_pm(*r['bad_final_acc'], latex=True)} & {_fmt_pm(*r['bad_error_prop'], latex=True)} & "
-            f"{_fmt_pm(*r['bad_explicit_corr'], latex=True)} & {_fmt_pm(*r['bad_strict_rec'], latex=True)} & "
+            f"{route_tex} & {_fmt_pm(r['q_final_acc'], latex=True)} & {_fmt_pm(r['good_final_acc'], latex=True)} & "
+            f"{_fmt_pm(r['bad_final_acc'], latex=True)} & {_fmt_pm(r['bad_error_prop'], latex=True)} & "
+            f"{_fmt_pm(r['bad_explicit_corr'], latex=True)} & {_fmt_pm(r['bad_strict_rec'], latex=True)} & "
             f"{r['gpu_hours']:.2f} \\\\"
         )
     tex_t2.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}"])
@@ -224,17 +318,40 @@ def build_tables_from_manifest(
     (out_dir / "table2_main_distill.md").write_text("\n".join(md_t2) + "\n", encoding="utf-8")
     (out_dir / "table2_main_distill.tex").write_text("\n".join(tex_t2) + "\n", encoding="utf-8")
 
+    # Render ID vs OOD split breakdown table when >1 split is present
+    if len(sorted_splits) > 1:
+        md_sp = ["# Table II-B: Split-Stratified Breakdown (`test_id` vs `test_ood`)", ""]
+        for sp in sorted_splits:
+            md_sp.extend(
+                [
+                    f"## Split: `{sp}`",
+                    "",
+                    "| Route | Q-only Acc (%) | Bad-Pref Acc (%) | Error-Prop (%) ↓ | Strict-Rec (%) |",
+                    "| :--- | :---: | :---: | :---: | :---: |",
+                ]
+            )
+            for row in split_tables[sp]:
+                md_sp.append(
+                    f"| {row['route']} | {_fmt_pm(row['q_final_acc'])} | {_fmt_pm(row['bad_final_acc'])} | "
+                    f"{_fmt_pm(row['bad_error_prop'])} | {_fmt_pm(row['bad_strict_rec'])} |"
+                )
+            md_sp.append("")
+        (out_dir / "table2_by_split.md").write_text("\n".join(md_sp), encoding="utf-8")
+
     # Render Paired Stats table
     md_ps = [
-        "# Pre-Registered Paired Comparisons (Clustered Paired Bootstrap, 95% CI)",
+        "# Pre-Registered Paired Comparisons (Clustered Paired Bootstrap, 95% CI + Holm-Bonferroni)",
         "",
-        "| Comparison | Metric | Δ (pp) | 95% CI (pp) | Bootstrap p | Verdict |",
-        "| :--- | :--- | :---: | :---: | :---: | :--- |",
+        "| Comparison | Metric | Δ (pp) | Per-Seed Δ | 95% CI (pp) | Raw p | Holm p | Verdict |",
+        "| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :--- |",
     ]
     for pr in paired_results:
+        p_raw_s = "<0.0001" if pr["bootstrap_p_value"] <= 0.0001 else f"{pr['bootstrap_p_value']:.4f}"
+        p_adj_s = "<0.0001" if pr.get("holm_adjusted_p", 1.0) <= 0.0001 else f"{pr.get('holm_adjusted_p', 1.0):.4f}"
+        sd_str = ", ".join(f"{d:+.1f}" for d in pr["seed_deltas_pp"])
         md_ps.append(
-            f"| {pr['label_b']} − {pr['label_a']} | {pr['metric']} | {pr['delta_pp']:+.2f} | "
-            f"[{pr['ci95_low_pp']:+.2f}, {pr['ci95_high_pp']:+.2f}] | {pr['bootstrap_p_value']:.4f} | **{pr['verdict']}** |"
+            f"| {pr['label_b']} − {pr['label_a']} | {pr['metric']} | {pr['delta_pp']:+.2f} | [{sd_str}] | "
+            f"[{pr['ci95_low_pp']:+.2f}, {pr['ci95_high_pp']:+.2f}] | {p_raw_s} | {p_adj_s} | **{pr['verdict']}** |"
         )
     (out_dir / "table2_paired_stats.md").write_text("\n".join(md_ps) + "\n", encoding="utf-8")
     (out_dir / "table2_paired_stats.json").write_text(json.dumps(paired_results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -260,22 +377,24 @@ def build_tables_from_manifest(
         ]
         for r in s2_rows:
             s2 = r["stage2"]
+            pre_s = f"{r['q_final_acc'][0]:.1f}" if r["q_final_acc"] else "—"
+            post_s = f"{s2['q_final_acc'][0]:.1f}" if s2["q_final_acc"] else "—"
             flip_s = f"{s2['flip_to_right_pct']:.1f}" if s2["flip_to_right_pct"] is not None else "—"
             forg_s = f"{s2['forgetting_pct']:.1f}" if s2["forgetting_pct"] is not None else "—"
             md_t3.append(
-                f"| {r['route']} | {r['q_final_acc'][0]:.1f} | {s2['q_final_acc'][0]:.1f} | {s2['delta_q_pp']:+.1f} | "
+                f"| {r['route']} | {pre_s} | {post_s} | {s2['delta_q_pp']:+.1f} | "
                 f"{flip_s} | {forg_s} | {s2['total_gpu_hours']:.2f} |"
             )
             route_tex = r["route"].replace("_", r"\_")
             tex_t3.append(
-                f"{route_tex} & {r['q_final_acc'][0]:.1f} & {s2['q_final_acc'][0]:.1f} & {s2['delta_q_pp']:+.1f} & "
+                f"{route_tex} & {pre_s} & {post_s} & {s2['delta_q_pp']:+.1f} & "
                 f"{flip_s} & {forg_s} & {s2['total_gpu_hours']:.2f} \\\\"
             )
         tex_t3.extend([r"\bottomrule", r"\end{tabular}", r"\end{table}"])
         (out_dir / "table3_rlvr_and_cost.md").write_text("\n".join(md_t3) + "\n", encoding="utf-8")
         (out_dir / "table3_rlvr_and_cost.tex").write_text("\n".join(tex_t3) + "\n", encoding="utf-8")
 
-    plot_payload = {"routes": summary_rows, "paired_stats": paired_results}
+    plot_payload = {"routes": summary_rows, "by_split": split_tables, "paired_stats": paired_results}
     (out_dir / "plot_data.json").write_text(json.dumps(plot_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return plot_payload
 

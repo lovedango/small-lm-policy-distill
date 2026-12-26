@@ -3,12 +3,13 @@
 
 project:
   name: "small-lm-policy-distill"
-  version: "v2.0"
+  version: "v2.1"
 
 models:
   teacher_id: "Qwen/Qwen2.5-7B-Instruct"
   student_id: "Qwen/Qwen2.5-1.5B-Instruct"
   dtype: "bfloat16"
+  attn_implementation: "sdpa"
   verify_vocab_match: true
 
 seeds:
@@ -23,13 +24,23 @@ prompting:
     End your final answer with \boxed{<number>}.
   max_new_tokens_synth: 320
   max_new_tokens_public: 512
+  sampling_temperature: 0.7
+  sampling_top_p: 0.95
+  repetition_penalty: 1.0           # Explicitly overrides Qwen2.5 generation_config (1.1 / 1.05)
 
 distillation:
   loss_type: "forward_kl"           # Choices: sft | forward_kl | reverse_kl | jsd
   temperature: 1.0
   kl_weight_lambda: 1.0             # L = (1 - lambda) * CE + lambda * T^2 * D(p_t^T || p_s^T)
-  chunk_size_tokens: 64             # Chunked KL over sequence length to prevent 48GB VRAM OOM
-  target_supervised_tokens: 0       # Fill exact integer after pilot calibration, then freeze
+  chunk_size_tokens: 64             # True hidden-state chunked KL over lm_head (<0.4 GB peak)
+  learning_rate: 2.0e-5
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  batch_size: 4
+  eval_batch_size: 64               # High-throughput inference batch size for 1.5B on 48GB L40S
+  teacher_eval_batch_size: 32       # High-throughput inference batch size for 7B on 48GB L40S
+  gen_batch_size: 32                # Batch size for Group C periodic rollout buffer
+  target_supervised_tokens: 150000  # Update & freeze after pilot calibration
 
 lora:
   r: 16
@@ -38,6 +49,6 @@ lora:
   target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
 paths:
-  frozen_data_dir: "data/frozen"
+  frozen_data_dir: "data/frozen/synth_v3"
   output_root: "outputs"            # Gitignored; store checkpoints & raw predictions here
   results_tables_dir: "results/tables"

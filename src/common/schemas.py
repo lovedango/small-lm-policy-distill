@@ -61,6 +61,8 @@ class ScoreRecord:
     error_propagated: bool | None  # Only defined on bad_prefix when trap_answer exists
     explicit_corrected: bool | None  # Only defined on bad_prefix
     strict_recovered: bool | None  # explicit_corrected AND final_correct
+    split: str = ""  # Preserves test_id vs test_ood / public split separation
+    template_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

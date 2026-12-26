@@ -1,27 +1,40 @@
-# 云端 Linux 48GB GPU（L40S）阶段 1 实操手册（乙专用）
+# 云端 Linux 48GB GPU（L40S）全流程实操手册（V2.1 加固版）
 
-> 按顺序复制粘贴执行即可，无需手动修改 Python 代码。所有大权重与原始预测均输出到 `outputs/`（已被 `.gitignore` 忽略，不会污染 GitHub 公开库）。
+> 已根据 5 路多 Agent 预演审计全部加固：杜绝 OOM、词表维度报错、配置覆盖、漏计离线算力与断链。
+> 按顺序复制粘贴即可跑通全套 3 种子实验（48GB L40S 预计总计 **30–43 卡时**，完全控制在百元预算内）。
 
 ---
 
-## Step 1：拉取仓库与配置 GPU 环境
+## Step 1：拉取仓库、保护预装 CUDA 环境与配置认证
 
 ```bash
+set -euo pipefail
 git clone https://github.com/lovedango/small-lm-policy-distill.git
 cd small-lm-policy-distill
 
-# 建议使用 Python 3.10–3.12 虚拟环境
-pip install -r requirements.txt
-pip install torch transformers datasets peft accelerate trl
+# 1. 先检查云镜像预装的 CUDA PyTorch（切勿裸跑 pip install torch 覆盖 CUDA！）
+python -c "import torch; print('PyTorch:', torch.__version__, 'CUDA:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
 
-# 配置 HuggingFace Token（如需镜像可加 HF_ENDPOINT=https://hf-mirror.com）
+# 2. 安装锁定版本的轻依赖与 HuggingFace 训练库（不含未使用的 trl）
+pip install -r requirements.txt
+pip install "transformers>=4.45.0,<5.0.0" "datasets>=3.0.0" "peft>=0.13.0" "accelerate>=0.34.0" hf_transfer
+
+# 3. 配置 HuggingFace Token 与国内镜像（.env 已被 .gitignore 屏蔽，且 src/__init__.py 自动加载）
 cp .env.example .env
-# 用 nano .env 填入你的 HF_TOKEN（绝不提交 .env！）
+# 用 nano .env 填入 HF_TOKEN（国内机器可取消注释 HF_ENDPOINT=https://hf-mirror.com）
+set -a && source .env && set +a
+
+# 4. 配置云端容器 Git 提交身份（确保 Step 6/8 能一键同步回 GitHub）
+git config user.name "lovedango"
+git config user.email "200917707+lovedango@users.noreply.github.com"
+# 如需推送回 GitHub，请提前配置 gh auth login 或 SSH key / PAT
 ```
 
 ---
 
-## Step 2：词表与聊天模板一致性硬校验（必过）
+## Step 2：词表 + `lm_head` 维度一致性硬校验（必过）
+
+`Qwen2.5-7B-Instruct`（`lm_head=152,064`）与 `Qwen2.5-1.5B-Instruct`（`lm_head=151,936`）共享 `151,665` 有效词表；代码已自动切片至 `151,665`：
 
 ```bash
 python -m src.train.verify_vocab \
@@ -29,157 +42,194 @@ python -m src.train.verify_vocab \
   --student Qwen/Qwen2.5-1.5B-Instruct \
   --out results/tables/vocab_audit_qwen25.json
 ```
-确认输出 `"passed": true` 后再继续。
+确认输出 `"passed": true` 后继续。
 
 ---
 
-## Step 3：小试校准（64 题 `pilot.jsonl`）与 Go/No-Go 门控
+## Step 3：小试校准（优先测 `synth_v3` 防天花板）与 Go/No-Go 门控
 
 ```bash
-# 1. 下载公开基准到 data/raw/public/（不进 Git）
-python -m src.data.load_public --benchmark all --out-dir data/raw/public --n-bad-prefix 256 --seed 42
+DATA_DIR="data/frozen/synth_v3"   # 默认用 4-6 步状态链防 1.5B 天花板；若过难可切回 synth_v2
 
-# 2. 用小试 64 题分别测教师与初始学生（或调用 smoke_distill --mode hf 测 C 组 10 步显存峰值）
-python -m src.train.smoke_distill \
-  --mode hf \
-  --config configs/base.yaml \
-  --dataset data/frozen/synth_v2/pilot.jsonl \
-  --out-dir outputs/pilot_smoke_hf \
-  --seed 42
+# 1. 下载公开基准（GSM8K 1,319 + SVAMP 1,000 + 配对 256 题 GSM8K prefix）到 data/raw/public/
+python -m src.data.load_public --benchmark all --svamp-split "train+test" \
+  --out-dir data/raw/public --n-bad-prefix 256 --seed 42
 
-# 3. 将教师和初始学生对 pilot.jsonl 的预测交给甲的自动门控审计脚本
+# 2. 独立高速评测：分别跑教师 (T) 与初始学生 (U) 在 64 题 pilot.jsonl 上的预测
+python -m src.eval.run_eval --mode hf --config configs/base.yaml \
+  --role teacher --group T --dataset "${DATA_DIR}/pilot.jsonl" \
+  --out-dir outputs/pilot_teacher
+
+python -m src.eval.run_eval --mode hf --config configs/base.yaml \
+  --role student --group U --dataset "${DATA_DIR}/pilot.jsonl" \
+  --out-dir outputs/pilot_student
+
+# 3. 10 步最坏显存压力测试（C 组 + JSD + 320 token + 真隐藏态分块 KL）
+python -m src.train.smoke_distill --mode hf --config configs/base.yaml \
+  --loss-type jsd --steps 10 --batch-size 4 --max-new-tokens 320 \
+  --dataset "${DATA_DIR}/pilot.jsonl" --out-dir outputs/pilot_smoke_hf --seed 42
+
+# 4. 自动 Go/No-Go 门控审计（直接读取真实测得的 peak_vram_gb！）
 python -m src.eval.pilot_audit \
-  --dataset data/frozen/synth_v2/pilot.jsonl \
+  --dataset "${DATA_DIR}/pilot.jsonl" \
   --teacher-preds outputs/pilot_teacher/predictions.jsonl \
   --student-preds outputs/pilot_student/predictions.jsonl \
-  --peak-vram-gb 32.0 \
+  --smoke-cost-csv outputs/pilot_smoke_hf/cost.csv \
   --out-md results/tables/pilot_gonogo_report.md \
   --out-json results/tables/pilot_gonogo_report.json
 ```
 
-> **只有看到 `GO` 结论后**，才冻结 `configs/base.yaml` 中的 `target_supervised_tokens` 并进入 Step 4。
+> **只有看到 `GO` 结论后**，才冻结 `configs/base.yaml` 中的 `prefix_mode` 和 `target_supervised_tokens` 并进入 Step 4。
 
 ---
 
-## Step 4：离线轨迹采样（A / SFT / B / B_div）
+## Step 4：评测基线 `U`/`T` + 离线轨迹采样（SFT 零 GPU 成本 CPU 过滤）
 
 ```bash
-# A 组（教师离线 1 条）与 SFT（仅保留最终答案正确的教师轨迹）
-python -m src.train.generate_trajectories --mode hf --config configs/base.yaml \
-  --group A --num-samples 1 --dataset data/frozen/synth_v2/train.jsonl \
-  --out outputs/trajectories/traj_A_s42.jsonl --seed 42
+DATA_DIR="data/frozen/synth_v3"
 
-python -m src.train.generate_trajectories --mode hf --config configs/base.yaml \
-  --group SFT --num-samples 1 --filter-correct --dataset data/frozen/synth_v2/train.jsonl \
-  --out outputs/trajectories/traj_SFT_s42.jsonl --seed 42
+# 1. 评测基线初始学生 U 与冻结教师 T 在正式 test.jsonl 上的基准表现（作为 Stage-2 U 起点与论文对照）
+python -m src.eval.run_eval --mode hf --config configs/base.yaml \
+  --role student --group U --dataset "${DATA_DIR}/test.jsonl" \
+  --out-dir outputs/eval_U_test --export-config-dir configs/runs
 
-# B 组（冻结初始学生离线 1 条）与 B_div 组（冻结初始学生离线 4 条，对齐 C 组多样性）
-python -m src.train.generate_trajectories --mode hf --config configs/base.yaml \
-  --group B --num-samples 1 --dataset data/frozen/synth_v2/train.jsonl \
-  --out outputs/trajectories/traj_B_s42.jsonl --seed 42
+python -m src.eval.run_eval --mode hf --config configs/base.yaml \
+  --role teacher --group T --dataset "${DATA_DIR}/test.jsonl" \
+  --out-dir outputs/eval_T_test --export-config-dir configs/runs
 
-python -m src.train.generate_trajectories --mode hf --config configs/base.yaml \
-  --group B_div --num-samples 4 --dataset data/frozen/synth_v2/train.jsonl \
-  --out outputs/trajectories/traj_Bdiv_s42.jsonl --seed 42
+# 2. 为 3 个预注册种子生成离线轨迹（A 用 7B 采 1 次 -> SFT 直接在 CPU 0.1 秒从 A 过滤，不重复跑 7B！）
+for SEED in 42 123 2026; do
+  python -m src.train.generate_trajectories --mode hf --config configs/base.yaml \
+    --group A --num-samples 1 --dataset "${DATA_DIR}/train.jsonl" \
+    --out "outputs/trajectories/traj_A_s${SEED}.jsonl" --seed "${SEED}"
+
+  python -m src.train.generate_trajectories --group SFT \
+    --filter-from "outputs/trajectories/traj_A_s${SEED}.jsonl" \
+    --out "outputs/trajectories/traj_SFT_s${SEED}.jsonl"
+
+  python -m src.train.generate_trajectories --mode hf --config configs/base.yaml \
+    --group B --num-samples 1 --dataset "${DATA_DIR}/train.jsonl" \
+    --out "outputs/trajectories/traj_B_s${SEED}.jsonl" --seed "${SEED}"
+
+  python -m src.train.generate_trajectories --mode hf --config configs/base.yaml \
+    --group B_div --num-samples 4 --dataset "${DATA_DIR}/train.jsonl" \
+    --out "outputs/trajectories/traj_Bdiv_s${SEED}.jsonl" --seed "${SEED}"
+done
 ```
 
 ---
 
 ## Step 5：第一阶段 5 路线等预算蒸馏（3 种子：`42, 123, 2026`）
 
-以种子 `42` 为例（其余种子替换 `--seed 123`、`--seed 2026`；散度消融替换 `--loss-type reverse_kl` 或 `jsd`）：
-
 ```bash
+DATA_DIR="data/frozen/synth_v3"
 TARGET_TOKENS=150000  # 按 Step 3 小试冻结值填写
 
-for GROUP in SFT A B B_div; do
-  TRAJ="outputs/trajectories/traj_${GROUP/B_div/Bdiv}_s42.jsonl"
+for SEED in 42 123 2026; do
+  for GROUP in SFT A B B_div; do
+    TRAJ_TAG="${GROUP/B_div/Bdiv}"
+    python -m src.train.run_distill --mode hf --config configs/base.yaml \
+      --group "${GROUP}" --loss-type forward_kl \
+      --train-dataset "${DATA_DIR}/train.jsonl" \
+      --eval-dataset "${DATA_DIR}/test.jsonl" \
+      --trajectories "outputs/trajectories/traj_${TRAJ_TAG}_s${SEED}.jsonl" \
+      --target-sup-tokens "${TARGET_TOKENS}" \
+      --export-config-dir configs/runs \
+      --out-dir "outputs/s1_${GROUP}_fkl_s${SEED}" \
+      --seed "${SEED}"
+  done
+
+  # C 组：真正每 16 步周期刷新 64 条轨迹，自动记录完整审计日志与 scored.jsonl
   python -m src.train.run_distill --mode hf --config configs/base.yaml \
-    --group "$GROUP" --loss-type forward_kl \
-    --train-dataset data/frozen/synth_v2/train.jsonl \
-    --eval-dataset data/frozen/synth_v2/test.jsonl \
-    --trajectories "$TRAJ" \
-    --target-sup-tokens "$TARGET_TOKENS" \
-    --out-dir "outputs/s1_${GROUP}_fkl_s42" \
-    --seed 42
+    --group C --loss-type forward_kl \
+    --train-dataset "${DATA_DIR}/train.jsonl" \
+    --eval-dataset "${DATA_DIR}/test.jsonl" \
+    --target-sup-tokens "${TARGET_TOKENS}" \
+    --refresh-interval-steps 16 \
+    --export-config-dir configs/runs \
+    --out-dir "outputs/s1_C_fkl_s${SEED}" \
+    --seed "${SEED}"
 done
+```
 
-# C 组（在线学生周期刷新，无需 --trajectories）
-python -m src.train.run_distill --mode hf --config configs/base.yaml \
-  --group C --loss-type forward_kl \
-  --train-dataset data/frozen/synth_v2/train.jsonl \
-  --eval-dataset data/frozen/synth_v2/test.jsonl \
-  --target-sup-tokens "$TARGET_TOKENS" \
-  --refresh-interval-steps 16 \
-  --out-dir outputs/s1_C_fkl_s42 \
-  --seed 42
+*(散度消融只需把 `--loss-type forward_kl` 改为 `reverse_kl` 或 `jsd`，输出到 `outputs/s1_B_div_rkl_s42` 等目录。)*
+
+---
+
+## Step 6：公开基准外推评测（SVAMP 1,000 + GSM8K 1,319 + 公开错前缀 256×3）
+
+```bash
+for PUB in gsm8k_test svamp_test gsm8k_bad_prefix; do
+  python -m src.eval.run_eval --mode hf --config configs/base.yaml \
+    --role student --group U --dataset "data/raw/public/${PUB}.jsonl" \
+    --out-dir "outputs/eval_U_${PUB}"
+
+  for GROUP in SFT A B B_div C; do
+    python -m src.eval.run_eval --mode hf --config configs/base.yaml \
+      --role student --group "${GROUP}" \
+      --adapter-dir "outputs/s1_${GROUP}_fkl_s42/adapter" \
+      --dataset "data/raw/public/${PUB}.jsonl" \
+      --out-dir "outputs/eval_s1_${GROUP}_${PUB}_s42"
+  done
+done
 ```
 
 ---
 
-## Step 6：评分汇总并安全回传 GitHub（关机前必做）
+## Step 7：第二阶段短程 RLVR（无 Critic Dr. GRPO，微批防 OOM ~10–13 GiB）
 
 ```bash
-# 1. 对任意运行跑三层无偏评分
-python -m src.eval.score \
-  --dataset data/frozen/synth_v2/test.jsonl \
-  --predictions outputs/s1_B_div_fkl_s42/predictions.jsonl \
-  --out-summary results/tables/s1_B_div_fkl_s42_summary.json
+DATA_DIR="data/frozen/synth_v3"
 
-# 2. 复制不可变 run.yaml 到 configs/runs/ 并运行一键安全同步
-mkdir -p configs/runs
-cp outputs/s1_*_s42/run.yaml configs/runs/ 2>/dev/null || true
-python scripts/sync_github.py -m "exp(s1): upload seed 42 run configs and summary tables"
-```
-
-> 关机释放 GPU 前，别忘了把 `outputs/` 下的 LoRA 权重与 `predictions.jsonl` 备份到网盘或 HuggingFace Hub！
-
----
-
-## Step 7：第二阶段短程 RLVR（无 Critic Dr. GRPO，模板族隔离）
-
-从初始学生 `U` 及第一阶段各终点（`SFT / A / B / B_div / C`）出发，在同一模板族隔离题库 `rlvr_train.jsonl` 与相同 rollout 预算下运行：
-
-```bash
-# U 直接 RLVR 基线（不加载第一阶段 adapter）
-python -m src.rlvr.run_rlvr --mode hf \
-  --config configs/rlvr_drgrpo_template.yaml \
-  --base-config configs/base.yaml \
-  --algorithm dr_grpo --init-group U \
-  --rlvr-dataset data/frozen/synth_v2/rlvr_train.jsonl \
-  --eval-dataset data/frozen/synth_v2/test.jsonl \
-  --out-dir outputs/s2_U_drgrpo_s42 --seed 42
-
-# 从第一阶段各蒸馏终点出发（以 B_div 为例，其余替换 GROUP）
-for GROUP in SFT A B B_div C; do
+for SEED in 42 123 2026; do
+  # U 直接 RLVR 基线（传入 Stage-1 U 的预测文件以自动产出 plasticity.json）
   python -m src.rlvr.run_rlvr --mode hf \
     --config configs/rlvr_drgrpo_template.yaml \
     --base-config configs/base.yaml \
-    --algorithm dr_grpo --init-group "$GROUP" \
-    --init-adapter "outputs/s1_${GROUP}_fkl_s42/adapter" \
-    --rlvr-dataset data/frozen/synth_v2/rlvr_train.jsonl \
-    --eval-dataset data/frozen/synth_v2/test.jsonl \
-    --out-dir "outputs/s2_${GROUP}_drgrpo_s42" --seed 42
+    --algorithm dr_grpo --init-group U \
+    --pre-predictions outputs/eval_U_test/predictions.jsonl \
+    --rlvr-dataset "${DATA_DIR}/rlvr_train.jsonl" \
+    --eval-dataset "${DATA_DIR}/test.jsonl" \
+    --export-config-dir configs/runs \
+    --out-dir "outputs/s2_U_drgrpo_s${SEED}" --seed "${SEED}"
+
+  # 从第一阶段各蒸馏终点续训（自包含 LoRA adapter，自动输出 scored.jsonl + plasticity.json + run.yaml）
+  for GROUP in SFT A B B_div C; do
+    python -m src.rlvr.run_rlvr --mode hf \
+      --config configs/rlvr_drgrpo_template.yaml \
+      --base-config configs/base.yaml \
+      --algorithm dr_grpo --init-group "${GROUP}" \
+      --init-adapter "outputs/s1_${GROUP}_fkl_s${SEED}/adapter" \
+      --pre-predictions "outputs/s1_${GROUP}_fkl_s${SEED}/predictions.jsonl" \
+      --rlvr-dataset "${DATA_DIR}/rlvr_train.jsonl" \
+      --eval-dataset "${DATA_DIR}/test.jsonl" \
+      --export-config-dir configs/runs \
+      --out-dir "outputs/s2_${GROUP}_drgrpo_s${SEED}" --seed "${SEED}"
+  done
 done
 ```
 
 ---
 
-## Step 8：一键生成 IEEE 论文主表（Markdown + LaTeX）与 300 DPI 高清配图
-
-将各组 3 种子的 `scored.jsonl`、`cost.csv` 和 `plasticity.json` 路径写入 `results/tables/runs_manifest.json` 后运行：
+## Step 8：自动汇总 Manifest、成本台账、IEEE 论文主表与 300 DPI 高清配图并回传 GitHub
 
 ```bash
-# 1. 一键生成 Table II (Markdown + IEEE LaTeX)、配对统计表、Table III 与 plot_data.json
+# 1. 自动扫描 outputs/ 生成 runs_manifest.json 与 cost_ledger.csv（零手工填路径）
+python scripts/build_runs_manifest.py --outputs-dir outputs --eval-stem test --out results/tables/runs_manifest.json
+python scripts/aggregate_cost_ledger.py --outputs-dir outputs --out results/tables/cost_ledger.csv
+
+# 2. 一键生成 Table II（含 ID/OOD 分层与 Holm-Bonferroni 配对检验）、Table III（RLVR）与 plot_data.json
 python -m src.eval.build_paper_tables \
   --manifest results/tables/runs_manifest.json \
   --out-dir results/tables
 
-# 2. 一键绘制 Fig. 2（错误前缀三层指标分解）与 Fig. 3（RLVR 可塑性 + 单卡 Pareto 前沿）
+# 3. 一键绘制 Fig. 2 与 Fig. 3（300 DPI PNG + 矢量 PDF）
 python -m src.eval.plot_paper_figures \
   --plot-data results/tables/plot_data.json \
   --out-dir results/figures
 
-# 3. 一键安全同步论文表格与图表回 GitHub
-python scripts/sync_github.py -m "exp(paper): generate IEEE tables and 300-DPI figures"
+# 4. 一键安全同步配置、台账、表格与高清配图回 GitHub
+python scripts/sync_github.py -m "exp(paper): upload configs, cost ledger, IEEE tables, and 300-DPI figures"
 ```
+
+> 关机释放 GPU 前，别忘了把 `outputs/` 下的 LoRA 权重与 `predictions.jsonl` 备份到网盘或 HuggingFace Hub！

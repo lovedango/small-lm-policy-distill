@@ -1,0 +1,48 @@
+{
+  "dataset_version": "synth_v3_hard",
+  "created_utc": "2026-12-26T05:06:24Z",
+  "files": [
+    {
+      "path": "data/frozen/synth_v3/pilot.jsonl",
+      "size_bytes": 71596,
+      "num_lines": 192,
+      "sha256": "5ceaf2a6454b73884d02cdec30f328d248b6fbd85ecb30e6e9734362ee41aa1f"
+    },
+    {
+      "path": "data/frozen/synth_v3/rlvr_train.jsonl",
+      "size_bytes": 360950,
+      "num_lines": 1024,
+      "sha256": "d2dbbb79a7ab288b8eaa629136b87c7253f187c1fddea94f7508a4ea7fc02f19"
+    },
+    {
+      "path": "data/frozen/synth_v3/test.jsonl",
+      "size_bytes": 588776,
+      "num_lines": 1536,
+      "sha256": "d4d8331d8cedc9d863b42dffc280407dd952b3c9080577b9423fca75f30ebd54"
+    },
+    {
+      "path": "data/frozen/synth_v3/test_id.jsonl",
+      "size_bytes": 283986,
+      "num_lines": 768,
+      "sha256": "82b5a9a65210bb38f4c1f926ea68d7ca32a4e754807806977dedc65117124acc"
+    },
+    {
+      "path": "data/frozen/synth_v3/test_ood.jsonl",
+      "size_bytes": 304790,
+      "num_lines": 768,
+      "sha256": "fff00005558c46929439b40039f3010ec46afb45ce4daf4e834b1d87b76ef78f"
+    },
+    {
+      "path": "data/frozen/synth_v3/train.jsonl",
+      "size_bytes": 347550,
+      "num_lines": 1024,
+      "sha256": "0d742e540ed3bf4214466cba01a52417f65a29b5f14e046c7085002820fc9994"
+    },
+    {
+      "path": "data/frozen/synth_v3/valid.jsonl",
+      "size_bytes": 286179,
+      "num_lines": 768,
+      "sha256": "4a3fc0e488a9e201c73c50dfdef33a0da9a76480efd12782a2e7668ce6664f94"
+    }
+  ]
+}

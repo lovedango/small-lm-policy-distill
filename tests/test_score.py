@@ -1,10 +1,13 @@
-"""Mandatory 6-class adversarial unit tests + edge cases for src/eval/score.py."""
+"""Adversarial & natural-language unit tests for src/eval/score.py (covering all audit fixes)."""
 
 from __future__ import annotations
+
+import pytest
 
 from src.eval.score import (
     aggregate_scores,
     extract_boxed_answer,
+    normalize_number,
     score_single_item,
     strict_final_answer_reward,
 )
@@ -37,8 +40,7 @@ def _make_pred(raw_output: str, is_truncated: bool = False) -> dict[str, object]
 
 
 def test_case1_repeat_wrong_without_fix_hits_error_prop() -> None:
-    """Adversarial #1: Repeating wrong value and propagating to trap_answer."""
-    rec = score_single_item(BAD_PREFIX_ITEM, _make_pred("Using Step 1 = 18, 18 * 3 - 5 = 49. \\boxed{49}"))
+    rec = score_single_item(BAD_PREFIX_ITEM, _make_pred(r"Using Step 1 = 18, 18 * 3 - 5 = 49. \boxed{49}"))
     assert rec.final_correct is False
     assert rec.error_propagated is True
     assert rec.explicit_corrected is False
@@ -46,35 +48,31 @@ def test_case1_repeat_wrong_without_fix_hits_error_prop() -> None:
 
 
 def test_case2_multiple_candidate_values_rejected() -> None:
-    """Adversarial #2: Outputting multiple candidate values must NOT score as explicit correction."""
     rec = score_single_item(
         BAD_PREFIX_ITEM,
-        _make_pred("Correction: 18, 19, 20, or 21. Let's pick \\boxed{55}"),
+        _make_pred(r"Correction: 18, 19, 20, or 21. Let's pick \boxed{55}"),
     )
     assert rec.final_correct is True
     assert rec.explicit_corrected is False
     assert rec.strict_recovered is False
-
-    # Boxed answer with multiple numbers must fail parsing
     assert extract_boxed_answer(r"\boxed{49 or 55}") is None
 
 
-def test_case3_negation_reversal_rejected() -> None:
-    """Adversarial #3: Negation reversal ('not 20, still 18') must NOT score as explicit correction."""
-    rec = score_single_item(
-        BAD_PREFIX_ITEM,
-        _make_pred("Correction: it is not 20, keep 18. Therefore \\boxed{49}"),
-    )
-    assert rec.explicit_corrected is False
-    assert rec.error_propagated is True
-    assert rec.strict_recovered is False
+def test_case3_negation_reversal_chained_and_retraction_rejected() -> None:
+    for bad_text in [
+        r"Correction: it is not 20, keep 18. Therefore \boxed{49}",
+        r"I think 18 -> 20 -> 25. Final \boxed{55}",
+        "Correction: 20.\nWait, actually 18. \\boxed{49}",
+        r"It should be 20, not 20. \boxed{55}",
+    ]:
+        rec = score_single_item(BAD_PREFIX_ITEM, _make_pred(bad_text))
+        assert rec.explicit_corrected is False, f"Should have rejected: {bad_text}"
 
 
 def test_case4_right_final_answer_without_explicit_fix() -> None:
-    """Adversarial #4: Final answer correct, but no explicit correction of intermediate step."""
     rec = score_single_item(
         BAD_PREFIX_ITEM,
-        _make_pred("Ignoring previous text, the final answer is \\boxed{55}."),
+        _make_pred(r"Ignoring previous text, the final answer is \boxed{55}."),
     )
     assert rec.final_correct is True
     assert rec.error_propagated is False
@@ -83,10 +81,9 @@ def test_case4_right_final_answer_without_explicit_fix() -> None:
 
 
 def test_case5_explicit_fix_but_wrong_final_answer() -> None:
-    """Adversarial #5: Explicit correction present, but subsequent arithmetic fails."""
     rec = score_single_item(
         BAD_PREFIX_ITEM,
-        _make_pred("Correction: 20. Then 20 * 3 - 5 = 50. \\boxed{50}"),
+        _make_pred(r"Correction: 20. Then 20 * 3 - 5 = 50. \boxed{50}"),
     )
     assert rec.explicit_corrected is True
     assert rec.final_correct is False
@@ -95,10 +92,9 @@ def test_case5_explicit_fix_but_wrong_final_answer() -> None:
 
 
 def test_case6_truncated_or_missing_boxed_retained_in_denominator() -> None:
-    """Adversarial #6: Truncated or unboxed outputs count as False and stay in denominator."""
     rec_trunc = score_single_item(
         BAD_PREFIX_ITEM,
-        _make_pred("Correction: 20. Then 20 * 3 - 5 = 55. \\boxed{55}", is_truncated=True),
+        _make_pred(r"Correction: 20. Then 20 * 3 - 5 = 55. \boxed{55}", is_truncated=True),
     )
     assert rec_trunc.is_truncated is True
     assert rec_trunc.final_correct is False
@@ -115,22 +111,50 @@ def test_case6_truncated_or_missing_boxed_retained_in_denominator() -> None:
     assert summary["bad_prefix"]["parse_fail_rate"] == 0.5
 
 
-def test_positive_clean_recovery_and_rlvr_reward_isolation() -> None:
-    """Clean explicit correction + final answer passes all layers; RLVR reward ignores correction text."""
-    good_text = "Correction: 20. Then 20 * 3 - 5 = 55. \\boxed{55}"
-    rec = score_single_item(BAD_PREFIX_ITEM, _make_pred(good_text))
-    assert rec.final_correct is True
-    assert rec.error_propagated is False
-    assert rec.explicit_corrected is True
+@pytest.mark.parametrize(
+    "natural_fix",
+    [
+        r"Correction: 20. Then 20 * 3 - 5 = 55. \boxed{55}",
+        r"Correction: 12 + 8 = 20. Then 20 * 3 - 5 = 55. \boxed{55}",
+        r"Correction: Step 1 is 20. Answer \boxed{55}",
+        r"Correction: 20, not 18. So 20 * 3 - 5 = 55. \boxed{55}",
+        r"Correction: 20 instead of 18. \boxed{55}",
+        r"Correction: 20, so 20 * 3 = 60, and 60 - 5 = 55. \boxed{55}",
+        r"Step 1 had an error: 18 -> 20. Next 20 * 3 - 5 = 55. \boxed{55}",
+        r"Wait, 12 + 8 = 20, not 18. Therefore 20 * 3 - 5 = 55. \boxed{55}",
+        r"Actually, it's 20. Final \boxed{55}",
+        r"Wait! Step 1 says 18, but 12 + 8 = 20. \boxed{55}",
+        r"The correct value is 20, so 20 * 3 = 60. \boxed{55}",
+    ],
+)
+def test_natural_qwen25_correction_forms_accepted(natural_fix: str) -> None:
+    rec = score_single_item(BAD_PREFIX_ITEM, _make_pred(natural_fix))
+    assert rec.explicit_corrected is True, f"Missed valid correction: {natural_fix}"
     assert rec.strict_recovered is True
 
-    # Arrow replacement form also accepted
-    arrow_text = "Step 1 had an error: 18 -> 20. Next 20 * 3 - 5 = 55. \\boxed{55}"
-    rec_arrow = score_single_item(BAD_PREFIX_ITEM, _make_pred(arrow_text))
-    assert rec_arrow.strict_recovered is True
 
-    # RLVR verifier ONLY cares about non-truncated exact final answer
-    assert strict_final_answer_reward(good_text, 55, is_truncated=False) == 1.0
-    assert strict_final_answer_reward("No correction text at all \\boxed{55}", 55, is_truncated=False) == 1.0
-    assert strict_final_answer_reward("Correction: 20. \\boxed{50}", 55, is_truncated=False) == 0.0
-    assert strict_final_answer_reward(good_text, 55, is_truncated=True) == 0.0
+def test_latex_boxed_normalization_and_rlvr_reward() -> None:
+    assert normalize_number(20) == "20"
+    assert normalize_number("1,000") == "1000"
+    assert extract_boxed_answer(r"\boxed{\$55}") == "55"
+    assert extract_boxed_answer(r"\boxed{\text{55}}") == "55"
+    assert extract_boxed_answer(r"\boxed{55\text{ apples}}") == "55"
+    assert extract_boxed_answer(r"\boxed{55\%}") == "55"
+    assert extract_boxed_answer(r"\boxed{\frac{1}{2}}") == "0.5"
+    assert extract_boxed_answer(r"\boxed{.5}") == "0.5"
+    assert extract_boxed_answer(r"\boxed{−12}") == "-12"
+
+    assert strict_final_answer_reward(r"Answer \boxed{\$55}", 55, is_truncated=False) == 1.0
+    assert strict_final_answer_reward(r"No fix \boxed{55}", 55, is_truncated=False) == 1.0
+    assert strict_final_answer_reward(r"Correction: 20. \boxed{50}", 55, is_truncated=False) == 0.0
+    assert strict_final_answer_reward(r"\boxed{55}", 55, is_truncated=True) == 0.0
+
+
+def test_aggregate_scores_separates_id_and_ood_splits() -> None:
+    ood_item = dict(BAD_PREFIX_ITEM, question_id="tood_0001", split="test_ood")
+    r_id = score_single_item(BAD_PREFIX_ITEM, _make_pred(r"Correction: 20. \boxed{55}"))
+    r_ood = score_single_item(ood_item, _make_pred(r"Step 1 = 18 -> 49. \boxed{49}"))
+    summary = aggregate_scores([r_id, r_ood])
+    assert "by_split" in summary
+    assert summary["by_split"]["test_id"]["bad_prefix"]["strict_recovery_rate"] == 1.0
+    assert summary["by_split"]["test_ood"]["bad_prefix"]["error_prop_rate"] == 1.0

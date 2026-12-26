@@ -139,7 +139,7 @@ def run_optional_tool(cmd: list[str], label: str, *, python_module: str | None =
             return True, f"[SKIP] {label}: 未安装 `{cmd[0]}`（建议 `pip install {cmd[0]}`）"
         full_cmd = [exe, *cmd[1:]]
 
-    proc = subprocess.run(full_cmd, cwd=str(ROOT), capture_output=True, text=True)
+    proc = subprocess.run(full_cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         detail = (proc.stdout + "\n" + proc.stderr).strip()
         return False, f"[FAIL] {label}:\n{detail}"
@@ -150,6 +150,19 @@ def main() -> int:
     print("=== Public GitHub Repo Pre-Push Check ===")
     files = iter_repo_files()
     issues = check_files_and_secrets(files)
+
+    # Ensure `.env` is never accidentally git-tracked in a public repo
+    if (ROOT / ".git").exists():
+        tracked_env = subprocess.run(
+            ["git", "ls-files", ".env"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if tracked_env.stdout.strip():
+            issues.append("[致命泄露] `.env` 已被 Git 追踪！请立即运行 `git rm --cached .env` 并轮换密钥。")
 
     if issues:
         print(f"[FAIL] 发现 {len(issues)} 项仓库规范/安全问题：")

@@ -1,8 +1,8 @@
-# Stage-2 Short-Horizon RLVR Configuration (Critic-Free Dr. GRPO / GRPO for single 48GB GPU)
+# Stage-2 Short-Horizon RLVR Configuration (Critic-Free Dr. GRPO / REINFORCE++ for single 48GB GPU)
 
 stage: "stage2_rlvr"
-algorithm: "dr_grpo"                # dr_grpo | grpo | reinforce_pp
-rlvr_dataset_version: "synth_v2_rlvr_disjoint"  # Must be template-family disjoint from Stage-1 & Test
+algorithm: "dr_grpo"                # dr_grpo | reinforce_pp
+rlvr_dataset_version: "synth_v3_rlvr_disjoint"  # Must be template-family disjoint from Stage-1 & Test
 
 init_routes: ["U", "SFT", "A", "B", "B_div", "C"]
 seeds: [42, 123, 2026]
@@ -11,13 +11,20 @@ rollout:
   group_size_G: 8
   temperature: 0.7
   top_p: 0.95
+  repetition_penalty: 1.0
   max_new_tokens: 320
+  rollout_gen_batch_size: 64        # Generation micro-batch size (KV-cache friendly on 48GB)
   total_rollout_budget: 8192        # Equal across all starting checkpoints
 
 optimization:
   kl_beta: 0.04                     # Against each route's own frozen Stage-1 endpoint
+  kl_log_ratio_clamp: 10.0          # Prevents exp(r - s) float32 overflow / NaN corruption
+  max_grad_norm: 1.0
   learning_rate: 5.0e-6
-  batch_size_prompts: 16
+  batch_size_prompts: 16            # 16 prompts x 8 rollouts = 128 trajectories per optimizer step
+  micro_batch_size: 4               # Forward/backward micro-batch (keeps peak VRAM ~10-13 GiB)
+  logp_chunk_size: 64               # Sequence chunking for -F.cross_entropy log-probs
+  lora_dropout: 0.0                 # Strictly 0.0 in RLVR to avoid step-0 eval/train KL mismatch
 
 reward:
   verifier: "strict_final_answer_only"  # NEVER reuse intermediate correction heuristics in reward

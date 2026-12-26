@@ -1,13 +1,16 @@
-"""Verify teacher/student tokenizer, vocab, and chat-template alignment (Primary Owner: 乙).
+"""Verify teacher/student tokenizer, model lm_head vocab size, and chat-template alignment (乙).
 
-Must pass before running any token-level KL distillation.
+Explicitly handles the Qwen2.5-7B (`config.vocab_size=152064`) vs Qwen2.5-1.5B (`151936`)
+padded lm_head dimension difference: both share identical active tokenizers (`151665` tokens),
+so token-level KL MUST slice both models' logits to `shared_active_vocab_size`.
 
 Usage:
-    # Local CPU check (no GPU / HF download needed):
+    # Local CPU check:
     python -m src.train.verify_vocab --mock
 
     # Cloud GPU server check against real Qwen2.5 models:
-    python -m src.train.verify_vocab --teacher Qwen/Qwen2.5-7B-Instruct --student Qwen/Qwen2.5-1.5B-Instruct
+    python -m src.train.verify_vocab --teacher Qwen/Qwen2.5-7B-Instruct \
+        --student Qwen/Qwen2.5-1.5B-Instruct --out results/tables/vocab_audit_qwen25.json
 """
 
 from __future__ import annotations
@@ -20,9 +23,10 @@ from typing import Any, Protocol
 
 
 class TokenizerLike(Protocol):
-    """Minimal tokenizer interface shared by HuggingFace AutoTokenizer and mock tokenizers."""
+    """Minimal tokenizer + config interface shared by HuggingFace wrappers and mock tokenizers."""
 
     vocab_size: int
+    model_vocab_size: int
     eos_token_id: int | None
     bos_token_id: int | None
     pad_token_id: int | None
@@ -34,7 +38,7 @@ class TokenizerLike(Protocol):
 
 @dataclass(frozen=True)
 class VocabAuditReport:
-    """Structured output of teacher-student tokenizer compatibility check."""
+    """Structured output of teacher-student tokenizer & lm_head compatibility check."""
 
     teacher_id: str
     student_id: str
@@ -44,6 +48,11 @@ class VocabAuditReport:
     chat_boundary_match: bool
     teacher_vocab_size: int
     student_vocab_size: int
+    teacher_model_vocab_size: int
+    student_model_vocab_size: int
+    shared_active_vocab_size: int
+    lm_head_vocab_mismatch: bool
+    requires_logit_slicing: bool
     mismatched_tokens_sample: list[str]
     passed: bool
 
@@ -54,7 +63,7 @@ class VocabAuditReport:
 class MockTokenizer:
     """Lightweight deterministic tokenizer for local CPU verification and unit tests."""
 
-    def __init__(self, extra_token: str | None = None) -> None:
+    def __init__(self, extra_token: str | None = None, model_vocab_size: int | None = None) -> None:
         base_tokens = [
             "<pad>", "<bos>", "<eos>", "<sys>", "<user>", "<assistant>",
             "Compute", "Step", "1:", "Correction:", "\\boxed{", "}", "+", "-", "*", "=",
@@ -63,6 +72,7 @@ class MockTokenizer:
             base_tokens.append(extra_token)
         self._vocab = {tok: idx for idx, tok in enumerate(base_tokens)}
         self.vocab_size = len(self._vocab)
+        self.model_vocab_size = model_vocab_size if model_vocab_size is not None else len(self._vocab)
         self.pad_token_id = 0
         self.bos_token_id = 1
         self.eos_token_id = 2
@@ -78,15 +88,17 @@ class MockTokenizer:
 
 
 class HFTokenizerWrapper:
-    """Thin adapter wrapping transformers.AutoTokenizer."""
+    """Adapter wrapping transformers.AutoTokenizer AND AutoConfig.vocab_size."""
 
     def __init__(self, model_id: str) -> None:
         try:
-            from transformers import AutoTokenizer
+            from transformers import AutoConfig, AutoTokenizer
         except ImportError as err:
             raise RuntimeError("Real tokenizer verification requires `transformers` installed.") from err
         self._tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=False)
+        cfg = AutoConfig.from_pretrained(model_id, trust_remote_code=False)
         self.vocab_size = int(self._tok.vocab_size)
+        self.model_vocab_size = int(getattr(cfg, "vocab_size", len(self._tok)))
         self.eos_token_id = self._tok.eos_token_id
         self.bos_token_id = self._tok.bos_token_id
         self.pad_token_id = self._tok.pad_token_id
@@ -110,7 +122,7 @@ def audit_tokenizers(
     teacher_id: str,
     student_id: str,
 ) -> VocabAuditReport:
-    """Compare vocab sizes, full token-ID mappings, special tokens, and chat prompt tokenization."""
+    """Compare tokenizer vocabularies, lm_head padded sizes, special tokens, and chat boundaries."""
     t_vocab = teacher.get_vocab()
     s_vocab = student.get_vocab()
 
@@ -140,7 +152,20 @@ def audit_tokenizers(
         for sys_p, usr, pref in probes
     )
 
-    passed = vocab_size_match and vocab_dict_exact_match and special_tokens_match and chat_boundary_match
+    shared_active = min(len(t_vocab), len(s_vocab))
+    t_mod_v = int(getattr(teacher, "model_vocab_size", len(t_vocab)))
+    s_mod_v = int(getattr(student, "model_vocab_size", len(s_vocab)))
+    lm_head_covers_active = (t_mod_v >= shared_active) and (s_mod_v >= shared_active)
+    lm_head_mismatch = t_mod_v != s_mod_v
+    requires_slicing = lm_head_mismatch or (t_mod_v > shared_active) or (s_mod_v > shared_active)
+
+    passed = (
+        vocab_size_match
+        and vocab_dict_exact_match
+        and special_tokens_match
+        and chat_boundary_match
+        and lm_head_covers_active
+    )
     return VocabAuditReport(
         teacher_id=teacher_id,
         student_id=student_id,
@@ -150,13 +175,18 @@ def audit_tokenizers(
         chat_boundary_match=chat_boundary_match,
         teacher_vocab_size=len(t_vocab),
         student_vocab_size=len(s_vocab),
+        teacher_model_vocab_size=t_mod_v,
+        student_model_vocab_size=s_mod_v,
+        shared_active_vocab_size=shared_active,
+        lm_head_vocab_mismatch=lm_head_mismatch,
+        requires_logit_slicing=requires_slicing,
         mismatched_tokens_sample=mismatches,
         passed=passed,
     )
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Audit teacher/student tokenizer & chat-template alignment.")
+    parser = argparse.ArgumentParser(description="Audit teacher/student tokenizer, lm_head, and chat-template alignment.")
     parser.add_argument("--teacher", type=str, default="Qwen/Qwen2.5-7B-Instruct")
     parser.add_argument("--student", type=str, default="Qwen/Qwen2.5-1.5B-Instruct")
     parser.add_argument("--mock", action="store_true", help="Use lightweight mock tokenizers for local verification.")
@@ -164,8 +194,9 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.mock:
-        teacher_tok: TokenizerLike = MockTokenizer()
-        student_tok: TokenizerLike = MockTokenizer()
+        # Simulate Qwen2.5 padded lm_head asymmetry (e.g., 128 vs 120) with identical active vocab (116)
+        teacher_tok: TokenizerLike = MockTokenizer(model_vocab_size=128)
+        student_tok: TokenizerLike = MockTokenizer(model_vocab_size=120)
         t_id, s_id = "mock-teacher-7b", "mock-student-1.5b"
     else:
         teacher_tok = HFTokenizerWrapper(args.teacher)

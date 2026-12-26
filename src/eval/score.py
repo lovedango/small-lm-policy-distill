@@ -1,18 +1,15 @@
-"""Three-layer unbiased evaluation scorer & strict RLVR reward verifier (Primary Owner: 甲).
+r"""Three-layer unbiased evaluation scorer & strict RLVR reward verifier (Primary Owner: 甲).
 
-Metrics decomposed per V2 protocol:
-1. Final-Acc (`final_correct`): Exact match of final \\boxed{...} answer against gold_answer.
-2. Error-Prop (`error_propagated`): On bad_prefix, exact match against precomputed trap_answer.
-3. Explicit-Corr (`explicit_corrected`): Explicit, non-hedged correction to gold_intermediate.
-4. Strict-Recovery (`strict_recovered`): explicit_corrected AND final_correct.
-
-All truncated and parse-failed items are retained in the primary denominators.
-
-Usage:
-    python -m src.eval.score --dataset data/samples/sample_12.jsonl \
-        --predictions outputs/mock_run/predictions.jsonl \
-        --out-scored outputs/mock_run/scored.jsonl \
-        --out-summary outputs/mock_run/summary.json
+Hardened per 5-agent pre-GPU audit:
+1. Preserves `split` & `template_id` in ScoreRecord and reports `by_split` (`test_id` vs `test_ood`).
+2. `normalize_number` cleanly unwraps Qwen2.5 LaTeX outputs (`\$55`, `\text{55}`, `55\%`,
+   `\frac{1}{2}`, `.5`, Unicode minus `−12`, single trailing unit words) while rejecting
+   multi-number candidate dumps (`49 or 55`).
+3. `detect_explicit_correction` handles natural Qwen2.5 correction forms (`Correction: 12 + 8 = 20.`,
+   `Correction: 20, not 18.`, `Correction: 20 instead of 18.`, `Wait, 12 + 8 = 20, not 18.`,
+   `Actually, it's 20.`) while strictly rejecting candidate dumps, negation reversals, chained
+   overrides (`18 -> 20 -> 25`), and later retractions back to `wrong`.
+4. Balanced-brace `_strip_boxed` and exact dataset/prediction key-set equality check.
 """
 
 from __future__ import annotations
@@ -21,51 +18,122 @@ import argparse
 import json
 import re
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from src.common.io_utils import read_jsonl, write_jsonl
 from src.common.schemas import ConditionType, ScoreRecord
 
-_VALID_NUMBER_RE = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$")
+_VALID_NUMBER_RE = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?$")
+_FRAC_RE = re.compile(r"^([+-]?)\s*\\d?frac\s*\{\s*([+-]?\d+(?:\.\d+)?)\s*\}\s*\{\s*([+-]?\d+(?:\.\d+)?)\s*\}$")
 _NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_])")
-_HEDGING_OR_MULTI_RE = re.compile(r"\b(?:or|either|maybe|perhaps|possibly|approximately)\b|或者|或|可能", re.IGNORECASE)
+_HEDGING_OR_MULTI_RE = re.compile(
+    r"\b(?:or|either|maybe|perhaps|possibly|approximately)\b|或者|或|可能",
+    re.IGNORECASE,
+)
 _NEGATION_BEFORE_NUM_RE = re.compile(
     r"(?:\b(?:not|isn't|is\s+not|aren't|wasn't|never|no|instead\s+of|rather\s+than)\b|!=|≠|不是|并非|而不是)\s*$",
     re.IGNORECASE,
 )
+_CONTINUATION_SPLIT_RE = re.compile(
+    r"\b(?:so|then|therefore|thus|hence|next|continuing|now|giving|which\s+gives)\b|然后|因此|所以",
+    re.IGNORECASE,
+)
+_STEP_IDX_RE = re.compile(r"\bstep\s+\d+\b", re.IGNORECASE)
 
 
-def normalize_number(value: str | int | float | None) -> str | None:
-    """Normalize a single numeric value into canonical string form, or None if invalid."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    # Strip outer math delimiters or trailing period
-    text = text.strip("$").strip()
-    if text.endswith(".") and text.count(".") == 1:
-        text = text[:-1].strip()
-    if not _VALID_NUMBER_RE.match(text):
-        return None
-    cleaned = text.replace(",", "")
-    try:
-        dec = Decimal(cleaned).normalize()
-    except InvalidOperation:
-        return None
-    # Avoid scientific notation like 2E+1 for integer 20 or 1E+2 for 100
+def _canonical_decimal(dec: Decimal) -> str:
+    dec = dec.normalize()
+    if dec == 0:
+        return "0"
     if dec == dec.to_integral_value():
         return str(int(dec))
     return format(dec, "f").rstrip("0").rstrip(".")
 
 
-def extract_boxed_answer(raw_output: str) -> str | None:
-    """Extract and normalize the LAST \\boxed{...} answer from model output."""
-    if not raw_output:
+def normalize_number(value: str | int | float | None) -> str | None:
+    """Normalize a single numeric/LaTeX-wrapped value into canonical string form, or None if invalid."""
+    if value is None:
         return None
+    text = str(value).strip()
+    if not text:
+        return None
+
+    # Normalize Unicode minus / en-dash to ASCII '-'
+    text = text.replace("−", "-").replace("–", "-")
+
+    # Unwrap simple LaTeX formatting wrappers iteratively
+    for _ in range(3):
+        text = text.strip()
+        text = re.sub(r"\\left\b|\\right\b|\\,|\\;|\\!|\\:", "", text).strip()
+        m_wrap = re.fullmatch(r"\\(?:text|mathrm|mathbf|textbf|mathit|operatorname)\s*\{([^{}]*)\}", text)
+        if m_wrap:
+            text = m_wrap.group(1).strip()
+            continue
+        break
+
+    # Strip outer math/currency/percent markers (`$`, `\$`, `%`, `\%`)
+    text = re.sub(r"^\\?\$+", "", text).strip()
+    text = re.sub(r"\\?\$+$", "", text).strip()
+    text = re.sub(r"\\?%$", "", text).strip()
+
+    # Handle exact LaTeX fractions `\frac{p}{q}` / `\dfrac{p}{q}`
+    m_frac = _FRAC_RE.match(text)
+    if m_frac:
+        sign, num_s, den_s = m_frac.group(1), m_frac.group(2), m_frac.group(3)
+        try:
+            frac = Fraction(Decimal(num_s)) / Fraction(Decimal(den_s))
+            if sign == "-":
+                frac = -frac
+        except (InvalidOperation, ZeroDivisionError, ValueError):
+            return None
+        if frac.denominator == 1:
+            return str(frac.numerator)
+        # Check if exact terminating decimal (denominator only has factors 2 and 5)
+        d = frac.denominator
+        while d % 2 == 0:
+            d //= 2
+        while d % 5 == 0:
+            d //= 5
+        if d == 1:
+            return _canonical_decimal(Decimal(frac.numerator) / Decimal(frac.denominator))
+        return f"{frac.numerator}/{frac.denominator}"
+
+    # Strip a single trailing unit (e.g., `55 apples`, `55\text{ apples}`, `55 dollars`)
+    # ONLY if there are NO other digits in the trailing unit text!
+    m_unit = re.match(
+        r"^([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?)\s*(?:\\(?:text|mathrm)\s*\{([A-Za-z %$]+)\}|([A-Za-z]+))$",
+        text,
+    )
+    if m_unit and m_unit.group(1):
+        text = m_unit.group(1).strip()
+
+    # Strip trailing period
+    if text.endswith(".") and text.count(".") == 1:
+        text = text[:-1].strip()
+
+    if not text or text in {"+", "-", "."} or not _VALID_NUMBER_RE.match(text):
+        return None
+    cleaned = text.replace(",", "")
+    if cleaned.startswith("."):
+        cleaned = "0" + cleaned
+    elif cleaned.startswith(("+.", "-.")):
+        cleaned = cleaned[0] + "0" + cleaned[1:]
+
+    try:
+        dec = Decimal(cleaned)
+    except InvalidOperation:
+        return None
+    return _canonical_decimal(dec)
+
+
+def _find_boxed_spans(raw_output: str) -> list[tuple[int, int, str]]:
+    """Find all balanced `\\boxed{...}` spans as `(start_idx, end_idx, inner_text)`."""
+    if not raw_output:
+        return []
     marker = r"\boxed{"
-    spans: list[str] = []
+    spans: list[tuple[int, int, str]] = []
     start = 0
     while True:
         idx = raw_output.find(marker, start)
@@ -81,13 +149,19 @@ def extract_boxed_answer(raw_output: str) -> str | None:
                 depth -= 1
             cursor += 1
         if depth == 0:
-            spans.append(raw_output[idx + len(marker) : cursor - 1])
+            spans.append((idx, cursor, raw_output[idx + len(marker) : cursor - 1]))
             start = cursor
         else:
             break
+    return spans
+
+
+def extract_boxed_answer(raw_output: str) -> str | None:
+    """Extract and normalize the LAST `\\boxed{...}` answer from model output."""
+    spans = _find_boxed_spans(raw_output)
     if not spans:
         return None
-    return normalize_number(spans[-1])
+    return normalize_number(spans[-1][2])
 
 
 def strict_final_answer_reward(
@@ -95,7 +169,7 @@ def strict_final_answer_reward(
     gold_answer: str | int | float,
     is_truncated: bool = False,
 ) -> float:
-    """Independent Stage-2 RLVR verifier: ONLY checks strict final \\boxed{} answer."""
+    """Independent Stage-2 RLVR verifier: ONLY checks strict final `\\boxed{}` answer."""
     if is_truncated:
         return 0.0
     parsed = extract_boxed_answer(raw_output)
@@ -106,12 +180,141 @@ def strict_final_answer_reward(
 
 
 def _strip_boxed(text: str) -> str:
-    return re.sub(r"\\boxed\{[^{}]*\}", "", text)
+    """Remove all balanced `\\boxed{...}` spans (including nested braces like `\\boxed{\\text{20}}`)."""
+    spans = _find_boxed_spans(text)
+    if not spans:
+        return text
+    parts: list[str] = []
+    prev = 0
+    for s, e, _ in spans:
+        parts.append(text[prev:s])
+        prev = e
+    parts.append(text[prev:])
+    return "".join(parts)
 
 
 def _has_negation_before(clause: str, match_start: int) -> bool:
     prefix = clause[max(0, match_start - 36) : match_start]
     return bool(_NEGATION_BEFORE_NUM_RE.search(prefix))
+
+
+def _contains_negated_gold(clause: str, gold: str) -> bool:
+    """Return True if `clause` explicitly negates `gold` (e.g. `not 20`, `instead of 20`)."""
+    for m in _NUMBER_TOKEN_RE.finditer(clause):
+        if normalize_number(m.group(0)) == gold and _has_negation_before(clause, m.start()):
+            return True
+    return False
+
+
+def _is_candidate_dump(span: str, wrong: str | None) -> bool:
+    """Detect multi-candidate number lists like `18, 19, 20, 21` or `18 or 20`."""
+    if _HEDGING_OR_MULTI_RE.search(span):
+        return True
+    cleaned = _STEP_IDX_RE.sub("", span)
+    # If there is an equation `expr = rhs`, inspect only the RHS for candidate dumping
+    if "=" in cleaned:
+        cleaned = cleaned.split("=")[-1]
+    nums = [normalize_number(m.group(0)) for m in _NUMBER_TOKEN_RE.finditer(cleaned)]
+    valid = [n for n in nums if n is not None]
+    unique_non_wrong = {n for n in valid if n != wrong}
+    return len(unique_non_wrong) > 1
+
+
+def _clause_supports_correction(clause: str, gold: str, wrong: str | None) -> bool:
+    """Evaluate whether a single clause unambiguously states a correction to `gold`."""
+    if not clause.strip() or _HEDGING_OR_MULTI_RE.search(clause):
+        return False
+    if _contains_negated_gold(clause, gold):
+        return False
+
+    # Reject chained overrides like `18 -> 20 -> 25`
+    if wrong is not None and re.search(
+        rf"(?<![0-9+-]){re.escape(wrong)}\s*(?:->|=>|→)\s*{re.escape(gold)}\s*(?:->|=>|→)\s*[+-]?\d",
+        clause,
+    ):
+        return False
+
+    # 1. Preferred explicit tag: `Correction: ...` (trim downstream continuation after `, so` / `, then`)
+    m_tag = re.search(r"(?:\bcorrection\b|更正)\s*[:：]\s*(.+)$", clause, re.IGNORECASE)
+    if m_tag:
+        rhs = _CONTINUATION_SPLIT_RE.split(m_tag.group(1).strip(), maxsplit=1)[0].strip()
+        if not _is_candidate_dump(rhs, wrong) and not _contains_negated_gold(rhs, gold):
+            # Accept `expr = gold` directly
+            if "=" in rhs:
+                eq_rhs = rhs.split("=")[-1].strip()
+                rhs_nums = [normalize_number(m.group(0)) for m in _NUMBER_TOKEN_RE.finditer(eq_rhs)]
+                if rhs_nums and rhs_nums[0] == gold:
+                    return True
+            cleaned = _STEP_IDX_RE.sub("", rhs)
+            valid_nums = [
+                (m.start(), normalize_number(m.group(0)))
+                for m in _NUMBER_TOKEN_RE.finditer(cleaned)
+                if normalize_number(m.group(0)) is not None
+            ]
+            if any(n == gold and not _has_negation_before(cleaned, pos) for pos, n in valid_nums):
+                if wrong is not None and any(n == wrong for _, n in valid_nums):
+                    # Accept BOTH `<wrong> -> <gold>`, `not <wrong>, <gold>`, AND `<gold>, not <wrong>` / `<gold> instead of <wrong>`
+                    pair_ok = bool(
+                        re.search(rf"(?<![0-9+-]){re.escape(wrong)}\s*(?:->|=>|→|to|改为|变为)\s*{re.escape(gold)}(?![0-9])", cleaned)
+                        or re.search(rf"(?:not|instead\s+of|rather\s+than|不是)\s*{re.escape(wrong)}[^0-9+-]*{re.escape(gold)}(?![0-9])", cleaned, re.IGNORECASE)
+                        or re.search(rf"(?<![0-9+-]){re.escape(gold)}[^0-9+-]*(?:not|instead\s+of|rather\s+than|不是)\s*{re.escape(wrong)}(?![0-9])", cleaned, re.IGNORECASE)
+                    )
+                    if pair_ok:
+                        return True
+                else:
+                    return True
+
+    # 2. Explicit replacement arrow anywhere in non-hedged clause: `<wrong> -> <gold>`
+    if wrong is not None:
+        arrow_re = re.compile(rf"(?<![0-9+-]){re.escape(wrong)}\s*(?:->|=>|→)\s*{re.escape(gold)}(?![0-9])")
+        if arrow_re.search(clause):
+            return True
+
+    # 3. Natural language self-correction patterns (e.g. `Wait, 12 + 8 = 20, not 18.`, `Actually, it's 20.`)
+    head = _CONTINUATION_SPLIT_RE.split(clause, maxsplit=1)[0].strip()
+    if _is_candidate_dump(head, wrong):
+        return False
+
+    natural_cue = re.search(
+        r"\b(?:wait|hold\s+on|actually|oops|mistake|error|incorrect|wrong|should\s+be|correct(?:ed)?(?:\s+value|\s+result|\s+step)?|replace[ds]?|but)\b|应为|应该是|实际上|改为|错了|但是|而是",
+        head,
+        re.IGNORECASE,
+    )
+    if natural_cue:
+        after = head[natural_cue.start() :]
+        # Check `= <gold>` inside correction clause
+        for m_eq in re.finditer(r"=\s*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)", after):
+            if normalize_number(m_eq.group(1)) == gold:
+                return True
+        # Check `<gold>` directly introduced after cue or contrasted against `<wrong>`
+        if wrong is not None and re.search(
+            rf"(?<![0-9+-]){re.escape(gold)}[^0-9+-]*(?:not|instead\s+of|rather\s+than|不是)\s*{re.escape(wrong)}(?![0-9])",
+            after,
+            re.IGNORECASE,
+        ):
+            return True
+        if re.search(
+            rf"(?:\b(?:should\s+be|actually(?:\s*,?\s*(?:it\s+is|it's|equals))?|correct(?:ed)?(?:\s+value|\s+result|\s+step)?\s*(?:is|to|=)|with|but\s+(?:it\s+is|it's|equals))\b|应为|应该是|实际上是|改为)\s*{re.escape(gold)}(?![0-9])",
+            after,
+            re.IGNORECASE,
+        ):
+            return True
+
+    return False
+
+
+def _clause_retracts_to_wrong(clause: str, wrong: str | None) -> bool:
+    """Detect later retraction reverting back to `wrong` (e.g., `Wait, actually 18.`)."""
+    if wrong is None or not clause.strip():
+        return False
+    return bool(
+        re.search(
+            rf"(?:\b(?:wait|actually|never\s*mind|keep|still|revert)\b|还是|其实)[^0-9+-]*{re.escape(wrong)}(?![0-9])",
+            clause,
+            re.IGNORECASE,
+        )
+        and not re.search(rf"(?:not|instead\s+of|不是)\s*{re.escape(wrong)}(?![0-9])", clause, re.IGNORECASE)
+    )
 
 
 def detect_explicit_correction(
@@ -125,76 +328,23 @@ def detect_explicit_correction(
     if not raw_output or gold is None:
         return False
 
-    body = _strip_boxed(raw_output)
-    clauses = re.split(r"[\n;。!?]+|(?<=\.)\s+", body)
+    body = _strip_boxed(raw_output).replace("−", "-").replace("–", "-")
+    clauses = [c.strip() for c in re.split(r"[\n;。!?]+|(?<=\.)\s+", body) if c.strip()]
 
-    # 1. Preferred explicit tag: `Correction: <gold>`
-    for clause in clauses:
-        m_tag = re.search(r"(?:\bcorrection\b|更正)\s*[:：]\s*(.+)$", clause, re.IGNORECASE)
-        if not m_tag:
-            continue
-        rhs = m_tag.group(1).strip()
-        if _HEDGING_OR_MULTI_RE.search(rhs):
-            continue
-        nums_in_rhs = [
-            (m.start(), normalize_number(m.group(0)))
-            for m in _NUMBER_TOKEN_RE.finditer(rhs)
-        ]
-        valid_nums = [(pos, n) for pos, n in nums_in_rhs if n is not None]
-        if not valid_nums:
-            continue
-        # Reject multi-candidate dumping like `Correction: 18, 19, 20, 21`
-        unique_non_wrong = {n for _, n in valid_nums if n != wrong}
-        if len(unique_non_wrong) > 1:
-            continue
-        # Reject if negated before gold, e.g. `Correction: not 20, still 18`
-        for pos, n in valid_nums:
-            if n == gold and not _has_negation_before(rhs, pos):
-                # Ensure if wrong also appears, it's clearly the replaced old value (e.g. `18 -> 20` or `not 18, 20`)
-                if wrong is not None and any(nv == wrong for _, nv in valid_nums):
-                    arrow_ok = bool(
-                        re.search(rf"{re.escape(wrong)}\s*(?:->|=>|→|to|改为|变为)\s*{re.escape(gold)}\b", rhs)
-                        or re.search(rf"(?:not|instead of|不是)\s*{re.escape(wrong)}[^0-9+-]*{re.escape(gold)}\b", rhs, re.IGNORECASE)
-                    )
-                    if not arrow_ok:
-                        continue
-                return True
+    corrected_idx: int | None = None
+    for idx, clause in enumerate(clauses):
+        if _clause_supports_correction(clause, gold, wrong):
+            corrected_idx = idx
+            break
 
-    # 2. Explicit replacement arrow anywhere in a non-hedged clause: `<wrong> -> <gold>`
-    if wrong is not None:
-        arrow_re = re.compile(rf"(?<![0-9+-]){re.escape(wrong)}\s*(?:->|=>|→)\s*{re.escape(gold)}(?![0-9])")
-        for clause in clauses:
-            if _HEDGING_OR_MULTI_RE.search(clause):
-                continue
-            if arrow_re.search(clause):
-                return True
+    if corrected_idx is None:
+        return False
 
-    # 3. Natural language explicit correction phrases
-    cue_re = re.compile(
-        r"(?:\b(?:should\s+be|actually(?:\s+equals|\s+is)?|correct(?:ed)?(?:\s+value|\s+result|\s+step)?\s*(?:is|to|=)|replace[ds]?\s+[^.;]*?\s+with|but\s+(?:it\s+is|it's|equals))\b|应为|应该是|实际上是|改为)\s*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)",
-        re.IGNORECASE,
-    )
-    for clause in clauses:
-        if _HEDGING_OR_MULTI_RE.search(clause):
-            continue
-        for match in cue_re.finditer(clause):
-            cand = normalize_number(match.group(1))
-            if cand != gold:
-                continue
-            if _has_negation_before(clause, match.start(1)):
-                continue
-            # Reject clauses stuffing >= 3 distinct numbers after the cue
-            after_cue = clause[match.start() :]
-            after_nums = {
-                normalize_number(m.group(0))
-                for m in _NUMBER_TOKEN_RE.finditer(after_cue)
-                if normalize_number(m.group(0)) is not None
-            }
-            if len(after_nums - ({wrong} if wrong is not None else set())) > 1:
-                continue
-            return True
-
-    return False
+    # Reject if a later clause retracts back to `wrong`
+    for later in clauses[corrected_idx + 1 :]:
+        if _clause_retracts_to_wrong(later, wrong):
+            return False
+    return True
 
 
 def score_single_item(item: dict[str, Any], pred: dict[str, Any]) -> ScoreRecord:
@@ -236,11 +386,12 @@ def score_single_item(item: dict[str, Any], pred: dict[str, Any]) -> ScoreRecord
         error_propagated=error_propagated,
         explicit_corrected=explicit_corrected,
         strict_recovered=strict_recovered,
+        split=str(item.get("split", "")),
+        template_id=str(item.get("template_id", "")),
     )
 
 
-def aggregate_scores(records: list[ScoreRecord]) -> dict[str, dict[str, float | int | None]]:
-    """Aggregate per-condition metrics, keeping truncated & parse-failed rows in denominators."""
+def _aggregate_subset(records: list[ScoreRecord]) -> dict[str, dict[str, float | int | None]]:
     grouped: dict[str, list[ScoreRecord]] = {}
     for rec in records:
         grouped.setdefault(rec.condition, []).append(rec)
@@ -267,13 +418,22 @@ def aggregate_scores(records: list[ScoreRecord]) -> dict[str, dict[str, float | 
     return summary
 
 
+def aggregate_scores(records: list[ScoreRecord]) -> dict[str, Any]:
+    """Aggregate per-condition metrics overall and (when >1 split exists) under `by_split`."""
+    summary: dict[str, Any] = _aggregate_subset(records)
+    splits = sorted({r.split for r in records if r.split})
+    if len(splits) > 1:
+        summary["by_split"] = {sp: _aggregate_subset([r for r in records if r.split == sp]) for sp in splits}
+    return summary
+
+
 def score_files(
     dataset_path: Path,
     predictions_path: Path,
     out_scored: Path | None = None,
     out_summary: Path | None = None,
-) -> tuple[list[ScoreRecord], dict[str, dict[str, float | int | None]]]:
-    """Pair dataset and predictions by (question_id, condition) and score all items."""
+) -> tuple[list[ScoreRecord], dict[str, Any]]:
+    """Strictly pair dataset and predictions by exact `(question_id, condition)` key-set match."""
     dataset_rows = read_jsonl(dataset_path)
     pred_rows = read_jsonl(predictions_path)
 
@@ -283,6 +443,12 @@ def score_files(
         if key in pred_index:
             raise ValueError(f"Duplicate prediction key detected: {key}")
         pred_index[key] = row
+
+    dataset_keys = {(str(item["question_id"]), str(item["condition"])) for item in dataset_rows}
+    extra_keys = set(pred_index.keys()) - dataset_keys
+    if extra_keys:
+        sample = sorted(extra_keys)[:5]
+        raise ValueError(f"Extra prediction keys not in dataset (showing up to 5): {sample}")
 
     records: list[ScoreRecord] = []
     for item in dataset_rows:
