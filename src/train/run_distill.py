@@ -385,7 +385,11 @@ def run_hf_distill(
         import torch
         from peft import LoraConfig, get_peft_model
         from tqdm import tqdm
-        from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
+        from transformers import (
+            AutoModelForCausalLM,
+            AutoTokenizer,
+            get_cosine_schedule_with_warmup,
+        )
     except ImportError as err:
         raise RuntimeError(
             "HF GPU training requires `torch`, `transformers`, `peft`, and `tqdm`. "
