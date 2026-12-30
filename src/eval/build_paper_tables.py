@@ -168,6 +168,7 @@ def build_tables_from_manifest(
                     detected_splits.add(sp)
     sorted_splits = sorted(detected_splits)
 
+    stage2_tests = []
     summary_rows: list[dict[str, Any]] = []
     outcomes_by_route: dict[str, dict[str, Any]] = {}
     split_tables: dict[str, list[dict[str, Any]]] = {sp: [] for sp in sorted_splits}
@@ -227,20 +228,35 @@ def build_tables_from_manifest(
             s2_q = _mean_sd_nullable([d["q_final_acc"] for d in s2_data])
             s2_sr = _mean_sd_nullable([d["bad_strict_rec"] for d in s2_data])
             s2_h, _ = _load_cost_totals(s2_cost)
-            flips, forgets = [], []
+            flips, forgets, bad_forgets = [], [], []
+            aligned = _align_seed_matrices(
+                [d["q_ids"] for d in seed_data], [d["q_outcomes"] for d in seed_data],
+                [d["q_ids"] for d in s2_data], [d["q_outcomes"] for d in s2_data],
+                pair_label=f"{route}: pre/post",
+            )
+            if aligned is None or (route != "U" and len(seed_data) != len(s2_data)):
+                raise ValueError(f"Unpaired pre/post data: {route}")
+            comparison = clustered_paired_bootstrap(
+                *aligned, label_a=route, label_b=f"{route}+RLVR", n_resamples=n_resamples, seed=seed
+            ).to_dict()
+            stage2_tests.append(comparison)
             for pp in s2_plast:
                 if pp.is_file():
                     pl = json.loads(pp.read_text(encoding="utf-8"))
-                    cond_key = "q_only" if "q_only" in pl else next(iter(pl), None)
+                    if pl.get("bad_prefix", {}).get("n_pre_right", 0):
+                        bad_forgets.append(100.0 * pl["bad_prefix"]["forgetting_rate"])
+                    cond_key = "q_only"
                     if cond_key and isinstance(pl[cond_key], dict):
                         flips.append(100.0 * float(pl[cond_key].get("flip_to_right_rate", 0.0)))
                         forgets.append(100.0 * float(pl[cond_key].get("forgetting_rate", 0.0)))
-            pre_q_mean = q_pair[0] if q_pair else 0.0
-            post_q_mean = s2_q[0] if s2_q else 0.0
             row_entry["stage2"] = {
                 "q_final_acc": s2_q,
                 "bad_strict_rec": s2_sr,
-                "delta_q_pp": round(post_q_mean - pre_q_mean, 2),
+                "delta_q_pp": comparison["delta_pp"],
+                "delta_stats": _mean_sd_nullable(comparison["seed_deltas_pp"]),
+                "bad_forgetting": _mean_sd_nullable(bad_forgets),
+                "flips": _mean_sd_nullable(flips),
+                "forgets": _mean_sd_nullable(forgets),
                 "flip_to_right_pct": round(float(np.mean(flips)), 2) if flips else None,
                 "forgetting_pct": round(float(np.mean(forgets)), 2) if forgets else None,
                 "rlvr_gpu_hours": round(s2_h, 4),
@@ -282,6 +298,12 @@ def build_tables_from_manifest(
         adj_ps = holm_bonferroni_adjust([float(r["bootstrap_p_value"]) for r in paired_results])
         for rec, p_adj in zip(paired_results, adj_ps, strict=True):
             rec["holm_adjusted_p"] = p_adj
+            rec["raw_verdict"] = rec["verdict"]
+            if rec["verdict"].startswith("SIGNIFICANT_"):
+                if p_adj >= 0.05:
+                    rec["verdict"] = "NOT_SIGNIFICANT_AFTER_HOLM"
+                elif rec["metric"] == "bad_prefix Error-Prop":
+                    rec["verdict"] = "SIGNIFICANT_WORSENING" if rec["delta_pp"] > 0 else "SIGNIFICANT_IMPROVEMENT"
 
     # Render Table II (Markdown & IEEE LaTeX)
     md_t2 = [
@@ -346,8 +368,8 @@ def build_tables_from_manifest(
         "| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :--- |",
     ]
     for pr in paired_results:
-        p_raw_s = "<0.0001" if pr["bootstrap_p_value"] <= 0.0001 else f"{pr['bootstrap_p_value']:.4f}"
-        p_adj_s = "<0.0001" if pr.get("holm_adjusted_p", 1.0) <= 0.0001 else f"{pr.get('holm_adjusted_p', 1.0):.4f}"
+        p_raw_s = "<0.0001" if pr["bootstrap_p_value"] < 0.0001 else f"{pr['bootstrap_p_value']:.4f}"
+        p_adj_s = "<0.0001" if pr.get("holm_adjusted_p", 1.0) < 0.0001 else f"{pr.get('holm_adjusted_p', 1.0):.4f}"
         sd_str = ", ".join(f"{d:+.1f}" for d in pr["seed_deltas_pp"])
         md_ps.append(
             f"| {pr['label_b']} − {pr['label_a']} | {pr['metric']} | {pr['delta_pp']:+.2f} | [{sd_str}] | "
@@ -359,38 +381,34 @@ def build_tables_from_manifest(
     # Render Table III (RLVR Plasticity & Compute Ledger)
     s2_rows = [r for r in summary_rows if "stage2" in r]
     if s2_rows:
+        adjusted = holm_bonferroni_adjust([r["bootstrap_p_value"] for r in stage2_tests])
+        for rec, adj in zip(stage2_tests, adjusted, strict=True):
+            rec["holm_adjusted_p"] = adj
+            rec["raw_verdict"] = rec.pop("verdict")
+        (out_dir / "table3_exploratory_paired.json").write_text(
+            json.dumps(stage2_tests, indent=2) + "\n", encoding="utf-8")
         md_t3 = [
-            "# Table III: Stage-2 Short-Horizon RLVR Plasticity & Compute Ledger",
+            "# Table III. RLVR by starting route (mean ± sample SD)",
             "",
-            "| Init Route | Pre Q-Acc (%) | Post Q-Acc (%) | Δ Q-Acc (pp) | Flip-to-Right (%) | Forgetting (%) ↓ | Total GPU-h |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| Init | Pre Q (%) | Post Q (%) | Δ (pp) | Flip (%) | Forget (%) | Post bad strict (%) | Bad final forget (%) | GPU-h | Exploratory Holm p |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         tex_t3 = [
-            r"\begin{table}[t]",
-            r"\centering",
-            r"\caption{Stage-2 Short-Horizon RLVR Plasticity and Total Single-GPU Cost.}",
-            r"\label{tab:rlvr_plasticity}",
-            r"\begin{tabular}{lcccccc}",
-            r"\toprule",
-            r"Init & Pre & Post & $\Delta$ (pp) & Flip$\uparrow$ & Forget$\downarrow$ & GPU-h \\",
+            r"\begin{table*}[t]", r"\centering", r"\scriptsize",
+            r"\caption{RLVR results by starting route. Rates are percentages. Paired Q tests are exploratory.}",
+            r"\label{tab:rlvr_plasticity}", r"\begin{tabular}{lccccccccc}", r"\toprule",
+            r"Init & Pre & Post & $\Delta$ (pp) & Flip & Forget & Bad SR & Bad forget & GPU-h & Holm $p$ \\",
             r"\midrule",
         ]
-        for r in s2_rows:
+        for r, adj in zip(s2_rows, adjusted, strict=True):
             s2 = r["stage2"]
-            pre_s = f"{r['q_final_acc'][0]:.1f}" if r["q_final_acc"] else "—"
-            post_s = f"{s2['q_final_acc'][0]:.1f}" if s2["q_final_acc"] else "—"
-            flip_s = f"{s2['flip_to_right_pct']:.1f}" if s2["flip_to_right_pct"] is not None else "—"
-            forg_s = f"{s2['forgetting_pct']:.1f}" if s2["forgetting_pct"] is not None else "—"
-            md_t3.append(
-                f"| {r['route']} | {pre_s} | {post_s} | {s2['delta_q_pp']:+.1f} | "
-                f"{flip_s} | {forg_s} | {s2['total_gpu_hours']:.2f} |"
-            )
-            route_tex = r["route"].replace("_", r"\_")
-            tex_t3.append(
-                f"{route_tex} & {pre_s} & {post_s} & {s2['delta_q_pp']:+.1f} & "
-                f"{flip_s} & {forg_s} & {s2['total_gpu_hours']:.2f} \\\\"
-            )
-        tex_t3.extend([r"\bottomrule", r"\end{tabular}", r"\end{table}"])
+            pairs = [r["q_final_acc"], s2["q_final_acc"], s2["delta_stats"], s2["flips"],
+                     s2["forgets"], s2["bad_strict_rec"], s2["bad_forgetting"]]
+            tail = [f"{s2['total_gpu_hours']:.2f}", f"{adj:.6f}"]
+            md_t3.append("| " + " | ".join([r["route"], *map(_fmt_pm, pairs), *tail]) + " |")
+            tex_t3.append(" & ".join([r["route"].replace("_", r"\_"),
+                                      *[_fmt_pm(x, latex=True) for x in pairs], *tail]) + r" \\")
+        tex_t3.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}"])
         (out_dir / "table3_rlvr_and_cost.md").write_text("\n".join(md_t3) + "\n", encoding="utf-8")
         (out_dir / "table3_rlvr_and_cost.tex").write_text("\n".join(tex_t3) + "\n", encoding="utf-8")
 

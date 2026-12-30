@@ -10,6 +10,10 @@ Controlled empirical & diagnostic codebase for studying **offline teacher trajec
 
 ---
 
+## GPUFree L40S
+
+Use the [staged cloud guide](docs/CLOUD_RUNBOOK.md) to clone the repository or use the matching offline archive. See the [pre-GPU audit](docs/PRE_GPU_AUDIT.md) for validation results and limitations. Start with the pilot and the separate memory stress test. CPU mock results cannot validate GPU readiness.
+
 ## Repository Layout & Ownership
 
 To prevent Git merge conflicts between the two experimenters, directories have clear primary owners:

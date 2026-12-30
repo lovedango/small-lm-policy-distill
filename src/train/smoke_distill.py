@@ -24,6 +24,7 @@ import yaml
 
 from src.common.io_utils import read_jsonl, sha256_file, write_jsonl
 from src.common.prompting import extract_eos_token_ids, format_chat_prompt, trim_generated_ids
+from src.common.revisions import REVISIONS
 from src.common.schemas import PredictionItem
 from src.common.seed import set_seed
 from src.train.losses import (
@@ -215,7 +216,7 @@ def run_hf_smoke(
     max_new_tokens: int | None = None,
     loss_type: LossType = "jsd",
 ) -> dict[str, Any]:
-    """Honest 10-step worst-case VRAM smoke test matching run_distill.py's exact GPU memory path."""
+    """Sampled smoke test. Check full-size C generation and RLVR separately."""
     try:
         import torch
         from peft import LoraConfig, get_peft_model
@@ -239,21 +240,21 @@ def run_hf_smoke(
     chunk_size = int(cfg["distillation"].get("chunk_size_tokens", 64))
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    tokenizer = AutoTokenizer.from_pretrained(student_id)
+    tokenizer = AutoTokenizer.from_pretrained(student_id, revision=REVISIONS.get(student_id))
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     active_vocab_size = len(tokenizer.get_vocab())
 
     teacher = AutoModelForCausalLM.from_pretrained(
-        teacher_id, torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
+        teacher_id, revision=REVISIONS.get(teacher_id), torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
     ).to(device).eval()
     teacher.config.use_cache = False
     for p in teacher.parameters():
         p.requires_grad_(False)
 
     base_student = AutoModelForCausalLM.from_pretrained(
-        student_id, torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
+        student_id, revision=REVISIONS.get(student_id), torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
     ).to(device)
     base_student.config.use_cache = False
     base_student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -268,6 +269,7 @@ def run_hf_smoke(
     )
     student = get_peft_model(base_student, lora_cfg)
     eos_ids = extract_eos_token_ids(tokenizer, student)
+    student.generation_config.suppress_tokens = list(range(len(tokenizer), student.config.vocab_size)) or None
     trainable_params = [p for p in student.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=2e-5)
 
@@ -297,7 +299,7 @@ def run_hf_smoke(
         student.eval()
         student.gradient_checkpointing_disable()
         student.config.use_cache = True
-        enc = tokenizer(prompts, return_tensors="pt", padding=True).to(device)
+        enc = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False, add_special_tokens=False).to(device)
         prompt_len = enc["input_ids"].shape[1]
         with torch.no_grad():
             gen_ids = student.generate(
@@ -364,7 +366,9 @@ def run_hf_smoke(
         )
         if not math.isfinite(loss_val):
             raise RuntimeError(f"Non-finite smoke loss at step {step}: {loss_val}")
-        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+        if n_sup <= 0:
+            raise RuntimeError("Empty smoke batch: no supervised tokens")
+        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0, error_if_nonfinite=True)
         optimizer.step()
         total_sup += n_sup
         losses.append(loss_val)

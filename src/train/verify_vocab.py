@@ -21,6 +21,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from src.common.revisions import REVISIONS
+
 
 class TokenizerLike(Protocol):
     """Minimal tokenizer + config interface shared by HuggingFace wrappers and mock tokenizers."""
@@ -95,8 +97,8 @@ class HFTokenizerWrapper:
             from transformers import AutoConfig, AutoTokenizer
         except ImportError as err:
             raise RuntimeError("Real tokenizer verification requires `transformers` installed.") from err
-        self._tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=False)
-        cfg = AutoConfig.from_pretrained(model_id, trust_remote_code=False)
+        self._tok = AutoTokenizer.from_pretrained(model_id, revision=REVISIONS.get(model_id), trust_remote_code=False)
+        cfg = AutoConfig.from_pretrained(model_id, revision=REVISIONS.get(model_id), trust_remote_code=False)
         self.vocab_size = int(self._tok.vocab_size)
         self.model_vocab_size = int(getattr(cfg, "vocab_size", len(self._tok)))
         self.eos_token_id = self._tok.eos_token_id

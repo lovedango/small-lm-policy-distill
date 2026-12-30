@@ -2,7 +2,7 @@
 
 Hardened per 5-agent pre-GPU audit:
 - Micro-batched forward/backward (`micro_batch_size=4`) + chunked `-F.cross_entropy` token log-probs
-  + precomputed scalar `r_logp` (`0.2 MB`) -> drops peak 48GB L40S VRAM from >122 GiB to ~10–13 GiB!
+  + precomputed scalar `r_logp` (`0.2 MB`). Measure actual peak on the target GPU.
 - PEFT + gradient checkpointing (`use_reentrant=False`, `enable_input_require_grads()`, `use_cache` toggle).
 - Continues Stage-1 LoRA directly (`is_trainable=True`, `lora_dropout=0.0`) so saved `adapter/` is
   self-contained on top of `Qwen2.5-1.5B-Instruct`! Strict error if non-`U` `--init-adapter` is missing.
@@ -27,6 +27,7 @@ import yaml
 
 from src.common.io_utils import read_jsonl, sha256_file, write_jsonl
 from src.common.prompting import extract_eos_token_ids, format_chat_prompt, trim_generated_ids
+from src.common.revisions import REVISIONS
 from src.common.schemas import GroupType, PredictionItem, ScoreRecord
 from src.common.seed import set_seed
 from src.eval.score import score_files, strict_final_answer_reward
@@ -236,7 +237,7 @@ def run_mock_rlvr(
 
     train_elapsed = round(time.perf_counter() - t0, 4)
     date_tag = datetime.now().strftime("%Y%m%d")
-    run_id = f"s2_{init_group}_{algorithm}_{rlvr_dataset.stem}_s{seed}_{date_tag}"
+    run_id = f"s2_{init_group}_{algorithm}_{rlvr_dataset.stem}_{eval_dataset.stem}_s{seed}_{date_tag}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     preds: list[dict[str, Any]] = []
@@ -305,6 +306,7 @@ def run_mock_rlvr(
         "rlvr_dataset": rlvr_dataset.as_posix(),
         "rlvr_dataset_sha256": sha256_file(rlvr_dataset),
         "eval_dataset": eval_dataset.as_posix(),
+        "eval_dataset_sha256": sha256_file(eval_dataset),
         "git_commit_sha": _git_sha(),
         "rlvr": {
             "group_size_G": group_size,
@@ -348,7 +350,7 @@ def _disable_lora_dropout(model: Any) -> None:
     for module in model.modules():
         if hasattr(module, "lora_dropout"):
             drop_dict = getattr(module, "lora_dropout", None)
-            if isinstance(drop_dict, dict):
+            if hasattr(drop_dict, "values"):
                 for sub in drop_dict.values():
                     if hasattr(sub, "p"):
                         sub.p = 0.0
@@ -373,7 +375,7 @@ def run_hf_rlvr(
     eval_batch_size: int | None = None,
     eval_max_new_tokens: int | None = None,
 ) -> dict[str, Any]:
-    """Memory-safe single-GPU 48GB critic-free Dr. GRPO / REINFORCE++ loop (~10-13 GiB peak)."""
+    """Memory-safe single-GPU 48GB critic-free Dr. GRPO / REINFORCE++ loop (measure peak on the target card)."""
     # Strict pre-flight checks BEFORE loading any model onto GPU
     if init_group != "U" and init_adapter_dir is None:
         raise ValueError(f"init_group={init_group!r} MUST specify --init-adapter pointing to its Stage-1 LoRA checkpoint.")
@@ -423,19 +425,21 @@ def run_hf_rlvr(
     micro_batch_size = int(rl_cfg["optimization"].get("micro_batch_size", 4))
     logp_chunk_size = int(rl_cfg["optimization"].get("logp_chunk_size", 64))
     eff_eval_bs = eval_batch_size or int(base_cfg["distillation"].get("eval_batch_size", 64))
-    eff_eval_max_new = eval_max_new_tokens or max_new_tokens
+    if group_size < 2 or total_rollout_budget <= 0 or total_rollout_budget % group_size:
+        raise ValueError("Rollout budget must contain whole groups of at least two samples")
+    eff_eval_max_new = eval_max_new_tokens or int(base_cfg["prompting"].get("max_new_tokens_synth", 320))
 
-    tokenizer = AutoTokenizer.from_pretrained(student_id)
+    tokenizer = AutoTokenizer.from_pretrained(student_id, revision=REVISIONS.get(student_id))
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
     # Frozen reference policy = each route's exact Stage-1 endpoint (3.1 GB bf16)
     ref_base = AutoModelForCausalLM.from_pretrained(
-        student_id, torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
+        student_id, revision=REVISIONS.get(student_id), torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
     ).to(device)
     if init_adapter_dir is not None:
-        ref_model = PeftModel.from_pretrained(ref_base, str(init_adapter_dir)).merge_and_unload().eval()
+        ref_model = PeftModel.from_pretrained(ref_base, str(init_adapter_dir)).eval()
     else:
         ref_model = ref_base.eval()
     ref_model.config.use_cache = False
@@ -444,7 +448,7 @@ def run_hf_rlvr(
 
     # Trainable policy: continue Stage-1 LoRA directly (self-contained single adapter on base student!)
     pol_base = AutoModelForCausalLM.from_pretrained(
-        student_id, torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
+        student_id, revision=REVISIONS.get(student_id), torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
     ).to(device)
     pol_base.config.use_cache = False
     pol_base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -452,7 +456,6 @@ def run_hf_rlvr(
 
     if init_adapter_dir is not None:
         policy = PeftModel.from_pretrained(pol_base, str(init_adapter_dir), is_trainable=True)
-        _disable_lora_dropout(policy)
     else:
         lora_cfg = LoraConfig(
             r=int(base_cfg["lora"]["r"]),
@@ -463,7 +466,11 @@ def run_hf_rlvr(
         )
         policy = get_peft_model(pol_base, lora_cfg)
 
+    _disable_lora_dropout(policy)
+    if any(isinstance(m, torch.nn.Dropout) and m.p != 0 for m in policy.modules()):
+        raise RuntimeError("Unexpected active dropout in the RLVR policy")
     eos_ids = extract_eos_token_ids(tokenizer, policy)
+    policy.generation_config.suppress_tokens = list(range(len(tokenizer), policy.config.vocab_size)) or None
     trainable_params = [p for p in policy.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=lr)
 
@@ -516,7 +523,7 @@ def run_hf_rlvr(
 
         for g_start in range(0, total_seqs, rollout_gen_bs):
             g_end = min(g_start + rollout_gen_bs, total_seqs)
-            enc = tokenizer(rep_prompts[g_start:g_end], return_tensors="pt", padding=True).to(device)
+            enc = tokenizer(rep_prompts[g_start:g_end], return_tensors="pt", padding=True, return_token_type_ids=False, add_special_tokens=False).to(device)
             prompt_len = enc["input_ids"].shape[1]
             with torch.no_grad():
                 gen_ids = policy.generate(
@@ -558,7 +565,7 @@ def run_hf_rlvr(
                 mb_ids = full_ids_all[mb_s:mb_e].to(device)
                 mb_attn = attn_all[mb_s:mb_e].to(device)
                 r_logits = ref_model(input_ids=mb_ids, attention_mask=mb_attn, use_cache=False).logits[:, :-1, :]
-                r_lp = _token_logprobs_chunked_torch(r_logits, mb_ids[:, 1:], chunk_size=logp_chunk_size)
+                r_lp = _token_logprobs_chunked_torch(r_logits[..., :len(tokenizer)], mb_ids[:, 1:], chunk_size=logp_chunk_size)
                 r_logp_chunks.append(r_lp.cpu())
                 del r_logits, r_lp
         r_logp_all = torch.cat(r_logp_chunks, dim=0)
@@ -579,7 +586,7 @@ def run_hf_rlvr(
             mb_r_logp = r_logp_all[mb_s:mb_e].to(device)
 
             s_logits = policy(input_ids=mb_ids, attention_mask=mb_attn, use_cache=False).logits[:, :-1, :]
-            s_logp = _token_logprobs_chunked_torch(s_logits, mb_ids[:, 1:], chunk_size=logp_chunk_size)
+            s_logp = _token_logprobs_chunked_torch(s_logits[..., :len(tokenizer)], mb_ids[:, 1:], chunk_size=logp_chunk_size)
             del s_logits
 
             log_ratio = (mb_r_logp - s_logp).clamp(-kl_clamp, kl_clamp)
@@ -600,7 +607,7 @@ def run_hf_rlvr(
             optimizer.zero_grad(set_to_none=True)
             raise RuntimeError(f"Non-finite RLVR loss detected at step {opt_steps}")
 
-        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=max_grad_norm)
+        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=max_grad_norm, error_if_nonfinite=True)
         optimizer.step()
 
         rollouts_done += total_seqs
@@ -618,7 +625,7 @@ def run_hf_rlvr(
     adapter_dir = out_dir / "adapter"
     policy.save_pretrained(str(adapter_dir))
 
-    del ref_model, optimizer
+    del ref_model, ref_base, optimizer
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -626,7 +633,7 @@ def run_hf_rlvr(
     t_eval_start = time.perf_counter()
     eval_rows = read_jsonl(eval_dataset)
     date_tag = datetime.now().strftime("%Y%m%d")
-    run_id = f"s2_{init_group}_{eff_algo}_{rlvr_dataset.stem}_s{seed}_{date_tag}"
+    run_id = f"s2_{init_group}_{eff_algo}_{rlvr_dataset.stem}_{eval_dataset.stem}_s{seed}_{date_tag}"
 
     policy.eval()
     policy.gradient_checkpointing_disable()
@@ -636,7 +643,7 @@ def run_hf_rlvr(
     for start in tqdm(range(0, len(eval_rows), eff_eval_bs), desc=f"Eval {run_id}"):
         batch = eval_rows[start : start + eff_eval_bs]
         prompts = [_build_prompt(str(r["question"]), r.get("prefix_text")) for r in batch]
-        enc = tokenizer(prompts, return_tensors="pt", padding=True).to(device)
+        enc = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False, add_special_tokens=False).to(device)
         prompt_len = enc["input_ids"].shape[1]
         with torch.no_grad():
             gen = policy.generate(
@@ -700,7 +707,7 @@ def run_hf_rlvr(
             "teacher_fwd_tokens": 0,
             "sup_tokens": gen_tokens,
             "opt_steps": opt_steps,
-            "peak_vram_gb": train_peak_vram,
+            "peak_vram_gb": round(torch.cuda.max_memory_allocated() / (1024 ** 3), 3) if torch.cuda.is_available() else 0.0,
             "gpu_seconds": train_elapsed,
             "gpu_model": gpu_model,
         },
@@ -716,12 +723,16 @@ def run_hf_rlvr(
         "rlvr_dataset": rlvr_dataset.as_posix(),
         "rlvr_dataset_sha256": sha256_file(rlvr_dataset),
         "eval_dataset": eval_dataset.as_posix(),
+        "eval_dataset_sha256": sha256_file(eval_dataset),
         "prefix_mode": prefix_mode,
         "git_commit_sha": _git_sha(),
         "rlvr": {
             "group_size_G": group_size,
             "kl_beta": kl_beta,
             "kl_log_ratio_clamp": kl_clamp,
+            "sampling_temperature": temp,
+            "sampling_top_p": top_p,
+            "logprob_policy": "unwarped_model",
             "micro_batch_size": micro_batch_size,
             "total_rollouts": rollouts_done,
             "opt_steps": opt_steps,

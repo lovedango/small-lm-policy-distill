@@ -24,6 +24,8 @@ FIELDNAMES = [
     "peak_vram_gb",
     "gpu_seconds",
     "gpu_model",
+    "accounting",
+    "scope",
 ]
 
 
@@ -38,7 +40,21 @@ def aggregate_costs(outputs_dir: Path, out_csv: Path) -> int:
                 rid = str(row.get("run_id", "")).strip()
                 if not rid:
                     continue
+                if rid in by_run_id:
+                    raise ValueError(f"Duplicate run_id {rid} in {csv_path}")
                 by_run_id[rid] = {k: str(row.get(k, "")) for k in FIELDNAMES}
+                parent = csv_path.parent.name
+                by_run_id[rid]["scope"] = (
+                    "preflight" if parent.startswith(("stress_", "pilot_"))
+                    else "ablation" if parent.startswith("ablation_")
+                    else "public" if parent.startswith("pub_")
+                    else "main"
+                )
+                by_run_id[rid]["accounting"] = {
+                    "stage1_offline_gen": "detail_included_in_stage1",
+                    "stage1_distill": "route_cost_including_shared_generation_excluding_eval",
+                    "stage2_rlvr": "training_only_excluding_eval",
+                }.get(row.get("stage"), "standalone")
 
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     with out_csv.open("w", encoding="utf-8", newline="") as f:

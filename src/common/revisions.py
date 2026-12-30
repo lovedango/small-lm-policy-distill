@@ -1,0 +1,6 @@
+"""Reviewed Hugging Face snapshots. Local test models have no remote revision."""
+
+REVISIONS = {
+    "Qwen/Qwen2.5-7B-Instruct": "a09a35458c702b33eeacc393d103063234e8bc28",
+    "Qwen/Qwen2.5-1.5B-Instruct": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+}

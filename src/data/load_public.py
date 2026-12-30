@@ -150,7 +150,7 @@ def build_gsm8k_items(
             if str(gold_v) == gold_ans:
                 continue  # Skip 1-step items where step1 == final answer
             wrong_v = perturb_intermediate_value(gold_v, rng)
-            if wrong_v != gold_v:
+            if wrong_v != gold_v and str(wrong_v) != gold_ans:
                 prefix_candidates.append((qid, question, gold_ans, expr, gold_v, wrong_v))
 
     rng.shuffle(prefix_candidates)

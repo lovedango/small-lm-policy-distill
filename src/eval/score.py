@@ -276,10 +276,13 @@ def _clause_supports_correction(clause: str, gold: str, wrong: str | None) -> bo
         return False
 
     natural_cue = re.search(
-        r"\b(?:wait|hold\s+on|actually|oops|mistake|error|incorrect|wrong|should\s+be|correct(?:ed)?(?:\s+value|\s+result|\s+step)?|replace[ds]?|but)\b|应为|应该是|实际上|改为|错了|但是|而是",
+        r"\b(?:wait|hold\s+on|actually|oops|mistake|error|incorrect|wrong|should\s+be|correct(?:ed)?(?:\s+value|\s+result|\s+step)?|replace[ds]?)\b|应为|应该是|实际上|改为|错了|而是",
         head,
         re.IGNORECASE,
     )
+    if not natural_cue and wrong is not None and re.search(r"\bbut\b|但是", head, re.IGNORECASE):
+        if any(normalize_number(m.group()) == wrong for m in _NUMBER_TOKEN_RE.finditer(head)):
+            natural_cue = re.search(r"\bbut\b|但是", head, re.IGNORECASE)
     if natural_cue:
         after = head[natural_cue.start() :]
         # Check `= <gold>` inside correction clause
@@ -329,6 +332,7 @@ def detect_explicit_correction(
         return False
 
     body = _strip_boxed(raw_output).replace("−", "-").replace("–", "-")
+    body = re.sub(r"(?<![\d,])[+-]?\d{1,3}(?:,\d{3})+(?!\d)", lambda m: m.group().replace(",", ""), body)
     clauses = [c.strip() for c in re.split(r"[\n;。!?]+|(?<=\.)\s+", body) if c.strip()]
 
     corrected_idx: int | None = None
@@ -445,6 +449,8 @@ def score_files(
         pred_index[key] = row
 
     dataset_keys = {(str(item["question_id"]), str(item["condition"])) for item in dataset_rows}
+    if len(dataset_keys) != len(dataset_rows) or not dataset_keys:
+        raise ValueError("Empty dataset or duplicate (question_id, condition) keys")
     extra_keys = set(pred_index.keys()) - dataset_keys
     if extra_keys:
         sample = sorted(extra_keys)[:5]

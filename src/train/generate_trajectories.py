@@ -23,6 +23,7 @@ import yaml
 
 from src.common.io_utils import read_jsonl, sha256_file, write_jsonl
 from src.common.prompting import extract_eos_token_ids, format_chat_prompt, trim_generated_ids
+from src.common.revisions import REVISIONS
 from src.common.seed import set_seed
 from src.eval.score import strict_final_answer_reward
 
@@ -82,6 +83,7 @@ def filter_trajectories_cpu(
     meta = {
         "group": group,
         "derived_from": source_path.as_posix(),
+        "dataset_sha256": source_meta.get("dataset_sha256"),
         "derived_from_sha256": sha256_file(source_path),
         "source_model_id": source_meta.get("source_model_id", "teacher"),
         "source_checkpoint_tag": source_meta.get("source_checkpoint_tag", "teacher@step0_frozen"),
@@ -266,19 +268,20 @@ def generate_hf_trajectories(
     )
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=REVISIONS.get(model_id))
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
     model = AutoModelForCausalLM.from_pretrained(
-        model_id,
+        model_id, revision=REVISIONS.get(model_id),
         torch_dtype=dtype,
         low_cpu_mem_usage=True,
         attn_implementation=attn_impl,
     ).to(device).eval()
     model.config.use_cache = True
     eos_ids = extract_eos_token_ids(tokenizer, model)
+    model.generation_config.suppress_tokens = list(range(len(tokenizer), model.config.vocab_size)) or None
 
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
@@ -320,7 +323,7 @@ def generate_hf_trajectories(
                 )
                 for r in batch
             ]
-            enc = tokenizer(prompts, return_tensors="pt", padding=True).to(device)
+            enc = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False, add_special_tokens=False).to(device)
             prompt_len = enc["input_ids"].shape[1]
 
             with torch.no_grad():

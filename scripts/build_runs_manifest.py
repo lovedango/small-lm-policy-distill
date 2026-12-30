@@ -32,6 +32,9 @@ def build_manifest(outputs_dir: Path, *, eval_stem: str = "test") -> dict[str, A
             },
         )
 
+    seen: set[tuple[str, str, int]] = set()
+    datasets: set[tuple[str, str]] = set()
+    seed_by_dir: dict[Path, int] = {}
     for run_yaml in sorted(outputs_dir.rglob("run.yaml")):
         rec = yaml.safe_load(run_yaml.read_text(encoding="utf-8")) or {}
         stage = str(rec.get("stage", ""))
@@ -39,12 +42,27 @@ def build_manifest(outputs_dir: Path, *, eval_stem: str = "test") -> dict[str, A
         if eval_stem and Path(eval_ds).stem != eval_stem:
             continue
 
+        if stage not in {"stage1_distill", "stage2_rlvr", "eval"}:
+            continue
+        route = str(rec.get("init_group", rec.get("group", "")))
+        if stage == "eval" and route not in {"U", "T"}:
+            continue
+        if stage == "stage1_distill" and rec.get("loss_type") != ("sft" if route == "SFT" else "forward_kl"):
+            continue  # Ablations have a separate analysis.
+        if stage == "stage2_rlvr" and rec.get("algorithm") != "dr_grpo":
+            continue
+        datasets.add((eval_ds, rec.get("eval_dataset_sha256", "")))
+        seed_by_dir[run_yaml.parent] = int(rec["seed"])
+        key = (stage, route, int(rec["seed"]))
+        if len(datasets) != 1 or key in seen:
+            raise ValueError(f"Mixed datasets or duplicate stage/route/seed: {run_yaml}")
+        seen.add(key)
         run_dir = run_yaml.parent
         scored = run_dir / "scored.jsonl"
         cost = run_dir / "cost.csv"
         plast = run_dir / "plasticity.json"
-        if not scored.is_file():
-            continue
+        if not scored.is_file() or not cost.is_file():
+            raise ValueError(f"Incomplete run: {run_dir}")
 
         if stage in {"stage1_distill", "eval"}:
             group = str(rec.get("group", ""))
@@ -63,10 +81,18 @@ def build_manifest(outputs_dir: Path, *, eval_stem: str = "test") -> dict[str, A
             if plast.is_file():
                 bucket["stage2_plasticity"].append(plast.as_posix())
 
+    for stage in ("stage1_distill", "stage2_rlvr"):
+        seed_sets = {frozenset(s for st, r, s in seen if st == stage and r == group)
+                     for kind, group, _ in seen if kind == stage}
+        if len(seed_sets) > 1:
+            raise ValueError(f"Unpaired seeds in {stage}")
+    for kind, group, seed in seen:
+        if kind == "stage2_rlvr" and group != "U" and ("stage1_distill", group, seed) not in seen:
+            raise ValueError(f"Missing paired Stage-1 for {group}, seed {seed}")
     # Remove empty optional stage2 keys for cleanliness
     cleaned: dict[str, dict[str, list[str]]] = {}
     for route, bucket in routes.items():
-        cleaned[route] = {k: sorted(v) for k, v in bucket.items() if v}
+        cleaned[route] = {k: sorted(v, key=lambda p: seed_by_dir[Path(p).parent]) for k, v in bucket.items() if v}
 
     return {"eval_stem": eval_stem, "routes": cleaned}
 

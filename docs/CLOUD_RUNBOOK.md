@@ -1,235 +1,129 @@
-# 云端 Linux 48GB GPU（L40S）全流程实操手册（V2.1 加固版）
+# 在算力自由用一张 L40S 跑蒸馏实验
 
-> 已根据 5 路多 Agent 预演审计全部加固：杜绝 OOM、词表维度报错、配置覆盖、漏计离线算力与断链。
-> 按顺序复制粘贴即可跑通全套 3 种子实验（48GB L40S 预计总计 **30–43 卡时**，完全控制在百元预算内）。
+**第一次只做到第 3 步。** 先看预实验，再决定是否继续付费。首次使用建议从 GitHub 克隆仓库。已有配套离线包时也可使用第 3 项的离线方式。
 
----
+## 1　选机器、放文件
 
-## Step 1：拉取仓库、保护预装 CUDA 环境与配置认证
-
-```bash
-set -euo pipefail
-git clone https://github.com/lovedango/small-lm-policy-distill.git
-cd small-lm-policy-distill
-
-# 1. 先检查云镜像预装的 CUDA PyTorch（切勿裸跑 pip install torch 覆盖 CUDA！）
-python -c "import torch; print('PyTorch:', torch.__version__, 'CUDA:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
-
-# 2. 安装锁定版本的轻依赖与 HuggingFace 训练库（不含未使用的 trl）
-pip install -r requirements.txt
-pip install "transformers>=4.45.0,<5.0.0" "datasets>=3.0.0" "peft>=0.13.0" "accelerate>=0.34.0" hf_transfer
-
-# 3. 配置 HuggingFace Token 与国内镜像（.env 已被 .gitignore 屏蔽，且 src/__init__.py 自动加载）
-cp .env.example .env
-# 用 nano .env 填入 HF_TOKEN（国内机器可取消注释 HF_ENDPOINT=https://hf-mirror.com）
-set -a && source .env && set +a
-
-# 4. 配置云端容器 Git 提交身份（确保 Step 6/8 能一键同步回 GitHub）
-git config user.name "lovedango"
-git config user.email "200917707+lovedango@users.noreply.github.com"
-# 如需推送回 GitHub，请提前配置 gh auth login 或 SSH key / PAT
-```
-
----
-
-## Step 2：词表 + `lm_head` 维度一致性硬校验（必过）
-
-`Qwen2.5-7B-Instruct`（`lm_head=152,064`）与 `Qwen2.5-1.5B-Instruct`（`lm_head=151,936`）共享 `151,665` 有效词表；代码已自动切片至 `151,665`：
+1. 在[算力自由](https://www.gpufree.cn/docs/guide/instance/)选按需使用、单张 L40S 48 GB。选带 CUDA PyTorch、Python 3.11 的 Linux 镜像，建议 PyTorch 2.6 或更新的兼容版本。先看控制台价格，记录开始时间和预算上限。没有实测总价或时长保证。
+2. 打开控制台的 Jupyter，点 **Terminal**。输入下面的命令。确认数据盘单独挂载，有至少 60 GiB 可用空间。若没有，先关机核对，别把模型放到系统盘。
 
 ```bash
-python -m src.train.verify_vocab \
-  --teacher Qwen/Qwen2.5-7B-Instruct \
-  --student Qwen/Qwen2.5-1.5B-Instruct \
-  --out results/tables/vocab_audit_qwen25.json
+df -h / /root/gpufree-data
 ```
-确认输出 `"passed": true` 后继续。
 
----
+3. **获取代码，两种方式任选一种。** 如果数据盘已有 `distill-l40s` 目录，请先确认里面是否有实验结果。已有实验按第 6 步恢复。
 
-## Step 3：小试校准（优先测 `synth_v3` 防天花板）与 Go/No-Go 门控
+**从 GitHub 克隆**。确认显示提交编号和标题后，直接去第 4 项。请保留目录名 `distill-l40s`，运行脚本会检查路径。
 
 ```bash
-DATA_DIR="data/frozen/synth_v3"   # 默认用 4-6 步状态链防 1.5B 天花板；若过难可切回 synth_v2
-
-# 1. 下载公开基准（GSM8K 1,319 + SVAMP 1,000 + 配对 256 题 GSM8K prefix）到 data/raw/public/
-python -m src.data.load_public --benchmark all --svamp-split "train+test" \
-  --out-dir data/raw/public --n-bad-prefix 256 --seed 42
-
-# 2. 独立高速评测：分别跑教师 (T) 与初始学生 (U) 在 64 题 pilot.jsonl 上的预测
-python -m src.eval.run_eval --mode hf --config configs/base.yaml \
-  --role teacher --group T --dataset "${DATA_DIR}/pilot.jsonl" \
-  --out-dir outputs/pilot_teacher
-
-python -m src.eval.run_eval --mode hf --config configs/base.yaml \
-  --role student --group U --dataset "${DATA_DIR}/pilot.jsonl" \
-  --out-dir outputs/pilot_student
-
-# 3. 10 步最坏显存压力测试（C 组 + JSD + 320 token + 真隐藏态分块 KL）
-python -m src.train.smoke_distill --mode hf --config configs/base.yaml \
-  --loss-type jsd --steps 10 --batch-size 4 --max-new-tokens 320 \
-  --dataset "${DATA_DIR}/pilot.jsonl" --out-dir outputs/pilot_smoke_hf --seed 42
-
-# 4. 自动 Go/No-Go 门控审计（直接读取真实测得的 peak_vram_gb！）
-python -m src.eval.pilot_audit \
-  --dataset "${DATA_DIR}/pilot.jsonl" \
-  --teacher-preds outputs/pilot_teacher/predictions.jsonl \
-  --student-preds outputs/pilot_student/predictions.jsonl \
-  --smoke-cost-csv outputs/pilot_smoke_hf/cost.csv \
-  --out-md results/tables/pilot_gonogo_report.md \
-  --out-json results/tables/pilot_gonogo_report.json
+cd /root/gpufree-data && test ! -e distill-l40s && git clone --branch main --single-branch https://github.com/lovedango/small-lm-policy-distill.git distill-l40s && git -C distill-l40s log -1 --oneline
 ```
 
-> **只有看到 `GO` 结论后**，才冻结 `configs/base.yaml` 中的 `prefix_mode` 和 `target_supervised_tokens` 并进入 Step 4。
-
----
-
-## Step 4：评测基线 `U`/`T` + 离线轨迹采样（SFT 零 GPU 成本 CPU 过滤）
+**使用配套离线包**。此方式需要已提供的压缩包和校验文件，GitHub 的 Download ZIP 目录结构不同。在 Jupyter 文件栏进入 `/root/gpufree-data`，上传 **distill-l40s.zip** 和 **distill-l40s.zip.sha256** 两个文件。不要上传密钥、令牌、整个电脑目录或旧 outputs。下面每块单独复制，回车。只有显示校验 OK 且成功解压才继续。已有同名目录就停，避免覆盖实验。
 
 ```bash
-DATA_DIR="data/frozen/synth_v3"
-
-# 1. 评测基线初始学生 U 与冻结教师 T 在正式 test.jsonl 上的基准表现（作为 Stage-2 U 起点与论文对照）
-python -m src.eval.run_eval --mode hf --config configs/base.yaml \
-  --role student --group U --dataset "${DATA_DIR}/test.jsonl" \
-  --out-dir outputs/eval_U_test --export-config-dir configs/runs
-
-python -m src.eval.run_eval --mode hf --config configs/base.yaml \
-  --role teacher --group T --dataset "${DATA_DIR}/test.jsonl" \
-  --out-dir outputs/eval_T_test --export-config-dir configs/runs
-
-# 2. 为 3 个预注册种子生成离线轨迹（A 用 7B 采 1 次 -> SFT 直接在 CPU 0.1 秒从 A 过滤，不重复跑 7B！）
-for SEED in 42 123 2026; do
-  python -m src.train.generate_trajectories --mode hf --config configs/base.yaml \
-    --group A --num-samples 1 --dataset "${DATA_DIR}/train.jsonl" \
-    --out "outputs/trajectories/traj_A_s${SEED}.jsonl" --seed "${SEED}"
-
-  python -m src.train.generate_trajectories --group SFT \
-    --filter-from "outputs/trajectories/traj_A_s${SEED}.jsonl" \
-    --out "outputs/trajectories/traj_SFT_s${SEED}.jsonl"
-
-  python -m src.train.generate_trajectories --mode hf --config configs/base.yaml \
-    --group B --num-samples 1 --dataset "${DATA_DIR}/train.jsonl" \
-    --out "outputs/trajectories/traj_B_s${SEED}.jsonl" --seed "${SEED}"
-
-  python -m src.train.generate_trajectories --mode hf --config configs/base.yaml \
-    --group B_div --num-samples 4 --dataset "${DATA_DIR}/train.jsonl" \
-    --out "outputs/trajectories/traj_Bdiv_s${SEED}.jsonl" --seed "${SEED}"
-done
+cd /root/gpufree-data && sha256sum -c distill-l40s.zip.sha256 && test ! -e distill-l40s && python -m zipfile -e distill-l40s.zip .
 ```
 
----
-
-## Step 5：第一阶段 5 路线等预算蒸馏（3 种子：`42, 123, 2026`）
+4. 开一个断网后仍能运行的终端。若提示缺少 tmux，在有权限的 Ubuntu 镜像内用 `apt-get update && apt-get install -y tmux` 安装。如果提示同名会话已存在，用第 6 步的重连命令。
 
 ```bash
-DATA_DIR="data/frozen/synth_v3"
-TARGET_TOKENS=150000  # 按 Step 3 小试冻结值填写
-
-for SEED in 42 123 2026; do
-  for GROUP in SFT A B B_div; do
-    TRAJ_TAG="${GROUP/B_div/Bdiv}"
-    python -m src.train.run_distill --mode hf --config configs/base.yaml \
-      --group "${GROUP}" --loss-type forward_kl \
-      --train-dataset "${DATA_DIR}/train.jsonl" \
-      --eval-dataset "${DATA_DIR}/test.jsonl" \
-      --trajectories "outputs/trajectories/traj_${TRAJ_TAG}_s${SEED}.jsonl" \
-      --target-sup-tokens "${TARGET_TOKENS}" \
-      --export-config-dir configs/runs \
-      --out-dir "outputs/s1_${GROUP}_fkl_s${SEED}" \
-      --seed "${SEED}"
-  done
-
-  # C 组：真正每 16 步周期刷新 64 条轨迹，自动记录完整审计日志与 scored.jsonl
-  python -m src.train.run_distill --mode hf --config configs/base.yaml \
-    --group C --loss-type forward_kl \
-    --train-dataset "${DATA_DIR}/train.jsonl" \
-    --eval-dataset "${DATA_DIR}/test.jsonl" \
-    --target-sup-tokens "${TARGET_TOKENS}" \
-    --refresh-interval-steps 16 \
-    --export-config-dir configs/runs \
-    --out-dir "outputs/s1_C_fkl_s${SEED}" \
-    --seed "${SEED}"
-done
+tmux new -s distill
 ```
 
-*(散度消融只需把 `--loss-type forward_kl` 改为 `reverse_kl` 或 `jsd`，输出到 `outputs/s1_B_div_rkl_s42` 等目录。)*
-
----
-
-## Step 6：公开基准外推评测（SVAMP 1,000 + GSM8K 1,319 + 公开错前缀 256×3）
+## 2　安装与检查
 
 ```bash
-for PUB in gsm8k_test svamp_test gsm8k_bad_prefix; do
-  python -m src.eval.run_eval --mode hf --config configs/base.yaml \
-    --role student --group U --dataset "data/raw/public/${PUB}.jsonl" \
-    --out-dir "outputs/eval_U_${PUB}"
-
-  for GROUP in SFT A B B_div C; do
-    python -m src.eval.run_eval --mode hf --config configs/base.yaml \
-      --role student --group "${GROUP}" \
-      --adapter-dir "outputs/s1_${GROUP}_fkl_s42/adapter" \
-      --dataset "data/raw/public/${PUB}.jsonl" \
-      --out-dir "outputs/eval_s1_${GROUP}_${PUB}_s42"
-  done
-done
+cd /root/gpufree-data/distill-l40s && bash scripts/cloud.sh setup
 ```
 
----
+看到 **Setup passed** 再继续。脚本在项目内创建 .venv，复用镜像里的 PyTorch，并用版本约束阻止安装程序换掉它。它会检查依赖、分词器所需库和 7 个合成数据文件。项目依赖不兼容时会停下。镜像中其他包的检查记录在 results/cloud/pip-check.txt。安装失败请保存末尾报错，先关机排查。运行中遇到冲突不要强行重装 torch。
 
-## Step 7：第二阶段短程 RLVR（无 Critic Dr. GRPO，微批防 OOM ~10–13 GiB）
+默认从 Hugging Face 下载。若服务器无法访问，按平台指导选择你信任的下载源，设置当前终端的 HF_ENDPOINT 后再运行。不要向第三方镜像传令牌。缓存放在数据盘 hf_cache，不改个人 .bashrc。不要在同一实验中切换模型版本或下载源。
+
+## 3　预实验，第一次在这里停
 
 ```bash
-DATA_DIR="data/frozen/synth_v3"
-
-for SEED in 42 123 2026; do
-  # U 直接 RLVR 基线（传入 Stage-1 U 的预测文件以自动产出 plasticity.json）
-  python -m src.rlvr.run_rlvr --mode hf \
-    --config configs/rlvr_drgrpo_template.yaml \
-    --base-config configs/base.yaml \
-    --algorithm dr_grpo --init-group U \
-    --pre-predictions outputs/eval_U_test/predictions.jsonl \
-    --rlvr-dataset "${DATA_DIR}/rlvr_train.jsonl" \
-    --eval-dataset "${DATA_DIR}/test.jsonl" \
-    --export-config-dir configs/runs \
-    --out-dir "outputs/s2_U_drgrpo_s${SEED}" --seed "${SEED}"
-
-  # 从第一阶段各蒸馏终点续训（自包含 LoRA adapter，自动输出 scored.jsonl + plasticity.json + run.yaml）
-  for GROUP in SFT A B B_div C; do
-    python -m src.rlvr.run_rlvr --mode hf \
-      --config configs/rlvr_drgrpo_template.yaml \
-      --base-config configs/base.yaml \
-      --algorithm dr_grpo --init-group "${GROUP}" \
-      --init-adapter "outputs/s1_${GROUP}_fkl_s${SEED}/adapter" \
-      --pre-predictions "outputs/s1_${GROUP}_fkl_s${SEED}/predictions.jsonl" \
-      --rlvr-dataset "${DATA_DIR}/rlvr_train.jsonl" \
-      --eval-dataset "${DATA_DIR}/test.jsonl" \
-      --export-config-dir configs/runs \
-      --out-dir "outputs/s2_${GROUP}_drgrpo_s${SEED}" --seed "${SEED}"
-  done
-done
+cd /root/gpufree-data/distill-l40s && bash scripts/cloud.sh pilot
 ```
 
----
-
-## Step 8：自动汇总 Manifest、成本台账、IEEE 论文主表与 300 DPI 高清配图并回传 GitHub
+首次会下载两个模型。程序先比较词表，再让两个模型各答 64 道题，每道有无前缀、正确前缀、错误前缀三种版本，共 192 条。随后做 10 步 JSD 训练。查看本次报告。
 
 ```bash
-# 1. 自动扫描 outputs/ 生成 runs_manifest.json 与 cost_ledger.csv（零手工填路径）
-python scripts/build_runs_manifest.py --outputs-dir outputs --eval-stem test --out results/tables/runs_manifest.json
-python scripts/aggregate_cost_ledger.py --outputs-dir outputs --out results/tables/cost_ledger.csv
-
-# 2. 一键生成 Table II（含 ID/OOD 分层与 Holm-Bonferroni 配对检验）、Table III（RLVR）与 plot_data.json
-python -m src.eval.build_paper_tables \
-  --manifest results/tables/runs_manifest.json \
-  --out-dir results/tables
-
-# 3. 一键绘制 Fig. 2 与 Fig. 3（300 DPI PNG + 矢量 PDF）
-python -m src.eval.plot_paper_figures \
-  --plot-data results/tables/plot_data.json \
-  --out-dir results/figures
-
-# 4. 一键安全同步配置、台账、表格与高清配图回 GitHub
-python scripts/sync_github.py -m "exp(paper): upload configs, cost ledger, IEEE tables, and 300-DPI figures"
+cat /root/gpufree-data/distill-l40s/results/cloud/tables/pilot_gonogo_report.md
 ```
 
-> 关机释放 GPU 前，别忘了把 `outputs/` 下的 LoRA 权重与 `predictions.jsonl` 备份到网盘或 HuggingFace Hub！
+| 检查 | 通过条件 |
+| --- | --- |
+| 教师原题 | 正确率至少 85%，截断率至多 3% |
+| 学生原题 | 正确率 25% 至 65%，截断率至多 5% |
+| 教师错误前缀 | 正确率至少 70%，错误传播至多 20%，截断率至多 5% |
+| 10 步训练峰值 | 大于 0 且不高于 42 GiB |
+
+必须同时看到 **Completed pilot** 和本次报告的 **GO**。NO-GO、报错、缺文件或只有旧报告都要停下，保留日志。不要为通过而降低门槛。下载报告后可先关机。
+
+## 4　额外压力测试与人工抽检
+
+```bash
+cd /root/gpufree-data/distill-l40s && bash scripts/cloud.sh stress
+```
+
+这里额外跑一次教师驻留的 C 路线生成和短训练，再从保存的适配器启动 128 次 RLVR 采样。只用预实验题评测。看到 **Completed stress** 才表示本次 5 条路径记录的显存峰值均在门槛内。记录值是 PyTorch 分配峰值，不能覆盖全部驱动开销和未来的最长输入。
+
+在 Jupyter 打开 `outputs/cloud/pilot_T` 与 `pilot_U` 下的 predictions.jsonl、scored.jsonl，按 question_id 和 condition 对照 `data/frozen/synth_v3/pilot.jsonl`。按交接清单抽查至少 30 条，包含正误前缀、格式异常和截断。核对最终答案、明确纠错、错误传播。30 条中有 1 条不一致就低于 98%，先排查。确认预算与方案后才进入下一步。不要看完正式测试分数再挑种子或调参。
+
+## 5　正式实验，每段完成后再启动下一段
+
+**第一批**包含 U、T 基线，42 号种子的 SFT、A、B、B_div、C 和六条 RLVR 路线。先检查训练日志和磁盘。每条主训练监督预算 150000 token，每条正式 RLVR 预算 8192 次采样。
+
+```bash
+cd /root/gpufree-data/distill-l40s && bash scripts/cloud.sh seed42
+```
+
+**第二批**补齐 123 和 2026。每批结束先备份。若预算不足，不要把单种子结果当作三种子结论。
+
+```bash
+cd /root/gpufree-data/distill-l40s && bash scripts/cloud.sh more
+```
+
+**主结果**在三种子完成后生成。只做主实验时可以到这里结束。
+
+```bash
+cd /root/gpufree-data/distill-l40s && bash scripts/cloud.sh report
+```
+
+**扩展实验**按预算分开启动。第一条跑 [GSM8K](https://huggingface.co/datasets/openai/gsm8k)、[SVAMP](https://huggingface.co/datasets/ChilleD/SVAMP) 和 GSM8K 配对前缀，共 51 次评测，含 U、T 和全部三种子的 Stage 1 适配器。SVAMP 合并 train 和 test 共 1000 题，只做零样本评测，不能标为官方 test-only。第二条只跑种子 42 的 B_div、C 两种额外损失，共四次。需要完整方案时两项都做。
+
+```bash
+cd /root/gpufree-data/distill-l40s && bash scripts/cloud.sh public
+```
+
+```bash
+cd /root/gpufree-data/distill-l40s && bash scripts/cloud.sh ablation
+```
+
+每次扩展完成后重跑 report。看 `results/cloud/tables` 下的 table2_main_distill.md、table2_by_split.md、table2_paired_stats.md、table3_rlvr_and_cost.md 和 supplement.csv。扩展结果按任务单列，supplement_summary.csv 另报跨种子均值与样本标准差，数值为 0 到 1 的比例。Table III 的同路线前后比较是探索性分析，与主表分开做 Holm 校正。检查两个扩展阶段都显示 Completed 后再引用完整结果。图在 `results/cloud/figures`。cost_ledger.csv 的离线生成已分摊进路线，不能整列求和估账单。以平台账单为准。
+
+## 6　断网、报错和恢复
+
+- 网页断开时先重连，不要重复启动。主动离开用 Ctrl+B，松手后按 D。tmux 不能跨关机保活。
+- 关机后重新开机，先回到第 1 步第 4 项新建会话，再执行中断的那一段。无需重新解压。每次只运行一段。
+- 显示 Verified 表示完成记录与文件校验相符。未完成的任务会从头重做，没有优化器步级续训。源代码、配置或已完成结果改变时程序停止。不要手动伪造完成记录。
+- CUDA out of memory 时先排查其他进程。保留旧目录和日志，在新解压的干净副本中降低对应评测或生成批量，再从预实验开始。训练批量变化会影响可比性，需记录并重新冻结方案。
+- 每次失败查看 `results/cloud/logs` 最新日志。没有解决前不要放着实例空转。
+
+```bash
+tmux attach -t distill
+```
+
+## 7　先备份，后关机，最后才考虑释放
+
+停止训练，确认没有任务写文件，并查看剩余空间。下面生成未压缩备份，需要额外空间。包含适配器、预测、轨迹、配置、脚本、公开集处理结果和日志，不含模型缓存或虚拟环境。
+
+```bash
+cd /root/gpufree-data/distill-l40s && bash scripts/cloud.sh backup
+```
+
+看到 **Backup ready** 后，在数据盘下载同名 .tar 和 .tar.sha256 到自己电脑。用 PowerShell 在下载目录运行 `Get-FileHash -Algorithm SHA256 -LiteralPath '实际文件名.tar'`，对照 .sha256 的第一串字符，并打开压缩包检查内容。不要把原始数据、凭据或适配器直接推送到公共仓库。
+
+在控制台点击关机并确认已关机。根据[平台常见问题](https://www.gpufree.cn/docs/guide/instance/qa.html)，关机后 GPU 停费，扩容盘可能继续计费，按需实例关机后通常 7 天自动释放。以控制台倒计时为准。释放会删除数据，无法恢复。关闭网页不会关机。

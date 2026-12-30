@@ -37,7 +37,7 @@ def _read_peak_vram_from_cost_csv(path: Path) -> float:
         rows = list(csv.DictReader(f))
     if not rows:
         raise ValueError(f"Empty cost CSV: {path}")
-    return max(float(r.get("peak_vram_gb", 0.0)) for r in rows)
+    return max(float(r["peak_vram_gb"]) for r in rows)
 
 
 def classify_teacher_bad_prefix(records: list[ScoreRecord]) -> dict[str, float | int]:
@@ -131,13 +131,15 @@ def evaluate_pilot_gates(
         ),
     ]
 
-    if peak_vram_gb is not None:
+    if peak_vram_gb is None:
+        gates.append(GateCheck("Single-GPU VRAM", False, "missing", "0 < peak <= 42 GiB", "Run HF smoke on GPU."))
+    else:
         gates.append(
             GateCheck(
                 name="Single-GPU 48GB VRAM headroom",
-                passed=(peak_vram_gb <= 42.0),
-                observed=f"Peak VRAM={peak_vram_gb:.2f} GB",
-                threshold="Peak VRAM <= 42.0 GB",
+                passed=(0.0 < peak_vram_gb <= 42.0),
+                observed=f"Peak VRAM={peak_vram_gb:.2f} GiB",
+                threshold="0 < Peak VRAM <= 42.0 GiB",
                 remediation="Reduce chunk_size_tokens or batch_size and re-run 10-step smoke_distill.",
             )
         )

@@ -27,6 +27,7 @@ import yaml
 
 from src.common.io_utils import read_jsonl, sha256_file, write_jsonl
 from src.common.prompting import extract_eos_token_ids, format_chat_prompt, trim_generated_ids
+from src.common.revisions import REVISIONS
 from src.common.schemas import PredictionItem
 from src.common.seed import set_seed
 from src.eval.score import score_files
@@ -242,7 +243,7 @@ def run_mock_distill(
 
     train_elapsed = round(time.perf_counter() - t0, 4)
     date_tag = datetime.now().strftime("%Y%m%d")
-    run_id = f"s1_{group}_{effective_loss}_{train_dataset.stem}_s{seed}_{date_tag}"
+    run_id = f"s1_{group}_{effective_loss}_{train_dataset.stem}_{eval_dataset.stem}_s{seed}_{date_tag}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if audit_log:
@@ -306,6 +307,7 @@ def run_mock_distill(
         "train_dataset": train_dataset.as_posix(),
         "train_dataset_sha256": sha256_file(train_dataset),
         "eval_dataset": eval_dataset.as_posix(),
+        "eval_dataset_sha256": sha256_file(eval_dataset),
         "git_commit_sha": _git_sha(),
         "teacher_model_id": "mock-teacher-7b",
         "student_base_model_id": "mock-student-1.5b",
@@ -359,6 +361,15 @@ def run_mock_distill(
     }
 
 
+def _token_lr_scale(progress: float, warmup: float) -> float:
+    """Cosine decay synchronized to supervised tokens, independent of response length."""
+    if not 0 <= warmup < 1:
+        raise ValueError("warmup_ratio must be in [0, 1)")
+    if progress < warmup:
+        return progress / warmup
+    return 0.5 * (1 + math.cos(math.pi * (min(progress, 1.0) - warmup) / (1.0 - warmup)))
+
+
 def run_hf_distill(
     *,
     config_path: Path,
@@ -388,7 +399,6 @@ def run_hf_distill(
         from transformers import (
             AutoModelForCausalLM,
             AutoTokenizer,
-            get_cosine_schedule_with_warmup,
         )
     except ImportError as err:
         raise RuntimeError(
@@ -431,7 +441,7 @@ def run_hf_distill(
         if not rep.passed:
             raise RuntimeError(f"Teacher/student tokenizer audit failed: {rep.to_dict()}")
 
-    tokenizer = AutoTokenizer.from_pretrained(student_id)
+    tokenizer = AutoTokenizer.from_pretrained(student_id, revision=REVISIONS.get(student_id))
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
@@ -440,7 +450,7 @@ def run_hf_distill(
     teacher = None
     if effective_loss != "sft":
         teacher = AutoModelForCausalLM.from_pretrained(
-            teacher_id,
+            teacher_id, revision=REVISIONS.get(teacher_id),
             torch_dtype=dtype,
             low_cpu_mem_usage=True,
             attn_implementation=attn_impl,
@@ -450,7 +460,7 @@ def run_hf_distill(
             p.requires_grad_(False)
 
     base_student = AutoModelForCausalLM.from_pretrained(
-        student_id,
+        student_id, revision=REVISIONS.get(student_id),
         torch_dtype=dtype,
         low_cpu_mem_usage=True,
         attn_implementation=attn_impl,
@@ -467,17 +477,12 @@ def run_hf_distill(
         task_type="CAUSAL_LM",
     )
     student = get_peft_model(base_student, lora_cfg)
+    student.train()
     eos_ids = extract_eos_token_ids(tokenizer, student)
+    student.generation_config.suppress_tokens = list(range(len(tokenizer), student.config.vocab_size)) or None
 
     trainable_params = [p for p in student.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=eff_lr)
-    est_total_steps = max(10, math.ceil(eff_target_tokens / max(1, eff_bs * 160)))
-    scheduler = get_cosine_schedule_with_warmup(
-        optimizer,
-        num_warmup_steps=max(1, int(est_total_steps * warmup_ratio)),
-        num_training_steps=est_total_steps,
-    )
-
     train_rows = [r for r in read_jsonl(train_dataset) if r.get("condition", "q_only") == "q_only"]
     if not train_rows:
         raise ValueError(f"No `q_only` rows found in {train_dataset}")
@@ -493,6 +498,21 @@ def run_hf_distill(
         if not offline_pool:
             raise ValueError(f"Empty trajectory file: {trajectories_path}")
         offline_gen_tokens, offline_gen_seconds, offline_meta = _load_offline_gen_cost(trajectories_path, offline_pool)
+
+        if offline_meta:
+            expected = {
+                "group": group,
+                "seed": seed,
+                "dataset_sha256": sha256_file(train_dataset),
+                "trajectory_file_sha256": sha256_file(trajectories_path),
+                "source_model_id": teacher_id if group in {"A", "SFT"} else student_id,
+            }
+            for key, value in expected.items():
+                if offline_meta.get(key) != value:
+                    raise ValueError(f"Wrong trajectory metadata {key}: {trajectories_path}")
+        training_questions = {str(r["question_id"]): r["question"] for r in train_rows}
+        if any(training_questions.get(str(t["question_id"])) != t["question"] for t in offline_pool):
+            raise ValueError("Offline trajectories contain questions outside the training split")
 
     sampler = _EpochSampler(len(train_rows) if group == "C" else len(offline_pool), seed=seed)
 
@@ -537,7 +557,7 @@ def run_hf_distill(
                     g_batch = refresh_qs[g_start : g_start + eff_gen_bs]
                     prompts = [_build_prompt(str(r["question"])) for r in g_batch]
                     p_ids_list = [tokenizer(p, add_special_tokens=False)["input_ids"] for p in prompts]
-                    enc = tokenizer(prompts, return_tensors="pt", padding=True).to(device)
+                    enc = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False, add_special_tokens=False).to(device)
                     prompt_len = enc["input_ids"].shape[1]
 
                     with torch.no_grad():
@@ -600,6 +620,8 @@ def run_hf_distill(
         )
         full_ids = full_ids.to(device)
         attn_mask = attn_mask.to(device)
+        remaining = eff_target_tokens - sup_tokens
+        resp_mask.masked_fill_(resp_mask.flatten().cumsum(0).view_as(resp_mask) > remaining, 0)
         resp_mask = resp_mask.to(device)
 
         # Forward only through transformer backbones (skipping full [B, L, 152064] logit allocation)
@@ -639,9 +661,11 @@ def run_hf_distill(
         if not math.isfinite(loss_val):
             raise RuntimeError(f"Non-finite distillation loss detected at step {opt_steps}: {loss_val}")
 
-        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=max_grad_norm)
+        progress = (sup_tokens + 0.5 * n_sup) / eff_target_tokens
+        for param_group in optimizer.param_groups:
+            param_group["lr"] = eff_lr * _token_lr_scale(progress, warmup_ratio)
+        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=max_grad_norm, error_if_nonfinite=True)
         optimizer.step()
-        scheduler.step()
 
         sup_tokens += n_sup
         opt_steps += 1
@@ -662,14 +686,14 @@ def run_hf_distill(
     # Free teacher (15GB) & optimizer before high-throughput evaluation
     if teacher is not None:
         del teacher
-    del optimizer, scheduler
+    del optimizer, t_lm_head, t_hidden
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
     t_eval_start = time.perf_counter()
     eval_rows = read_jsonl(eval_dataset)
     date_tag = datetime.now().strftime("%Y%m%d")
-    run_id = f"s1_{group}_{effective_loss}_{train_dataset.stem}_s{seed}_{date_tag}"
+    run_id = f"s1_{group}_{effective_loss}_{train_dataset.stem}_{eval_dataset.stem}_s{seed}_{date_tag}"
 
     student.eval()
     student.gradient_checkpointing_disable()
@@ -679,7 +703,7 @@ def run_hf_distill(
     for start in tqdm(range(0, len(eval_rows), eff_eval_bs), desc=f"Eval {run_id}"):
         batch = eval_rows[start : start + eff_eval_bs]
         prompts = [_build_prompt(str(r["question"]), r.get("prefix_text")) for r in batch]
-        enc = tokenizer(prompts, return_tensors="pt", padding=True).to(device)
+        enc = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False, add_special_tokens=False).to(device)
         prompt_len = enc["input_ids"].shape[1]
         with torch.no_grad():
             gen = student.generate(
@@ -734,7 +758,7 @@ def run_hf_distill(
             "teacher_fwd_tokens": teacher_fwd_tokens,
             "sup_tokens": sup_tokens,
             "opt_steps": opt_steps,
-            "peak_vram_gb": train_peak_vram,
+            "peak_vram_gb": round(torch.cuda.max_memory_allocated() / (1024 ** 3), 3) if torch.cuda.is_available() else 0.0,
             "gpu_seconds": total_train_gpu_s,
             "gpu_model": gpu_model,
         },
@@ -750,6 +774,7 @@ def run_hf_distill(
         "train_dataset": train_dataset.as_posix(),
         "train_dataset_sha256": sha256_file(train_dataset),
         "eval_dataset": eval_dataset.as_posix(),
+        "eval_dataset_sha256": sha256_file(eval_dataset),
         "git_commit_sha": _git_sha(),
         "teacher_model_id": teacher_id,
         "student_base_model_id": student_id,
@@ -767,6 +792,8 @@ def run_hf_distill(
             "temperature": eff_temp,
             "kl_weight_lambda": eff_lambda,
             "learning_rate": eff_lr,
+            "lr_schedule": "cosine_by_supervised_tokens",
+            "warmup_ratio": warmup_ratio,
             "max_new_tokens": eff_max_new,
             "chunk_size_tokens": chunk_size,
             "target_supervised_tokens": eff_target_tokens,

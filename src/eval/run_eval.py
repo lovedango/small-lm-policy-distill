@@ -35,6 +35,7 @@ import yaml
 
 from src.common.io_utils import read_jsonl, sha256_file, write_jsonl
 from src.common.prompting import extract_eos_token_ids, format_chat_prompt, trim_generated_ids
+from src.common.revisions import REVISIONS
 from src.common.schemas import GroupType, PredictionItem
 from src.common.seed import set_seed
 from src.eval.score import score_files
@@ -195,6 +196,10 @@ def run_hf_eval(
     export_config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """High-throughput GPU evaluation for Teacher (T), Initial Student (U), or LoRA adapters."""
+    if (role == "teacher") != (group == "T"):
+        raise ValueError("Teacher must use group T and vice versa")
+    if (adapter_dir is None) != (group in {"U", "T"}):
+        raise ValueError("Trained groups require an adapter, U and T forbid adapters")
     if adapter_dir is not None and not adapter_dir.is_dir():
         raise FileNotFoundError(f"Adapter directory not found: {adapter_dir}")
 
@@ -232,23 +237,24 @@ def run_hf_eval(
     )
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=REVISIONS.get(model_id))
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
     base_model = AutoModelForCausalLM.from_pretrained(
-        model_id,
+        model_id, revision=REVISIONS.get(model_id),
         torch_dtype=dtype,
         low_cpu_mem_usage=True,
         attn_implementation=attn_impl,
     ).to(device)
     if adapter_dir is not None:
-        model = PeftModel.from_pretrained(base_model, str(adapter_dir)).merge_and_unload().eval()
+        model = PeftModel.from_pretrained(base_model, str(adapter_dir)).eval()
     else:
         model = base_model.eval()
     model.config.use_cache = True
     eos_ids = extract_eos_token_ids(tokenizer, model)
+    model.generation_config.suppress_tokens = list(range(len(tokenizer), model.config.vocab_size)) or None
 
     rows = read_jsonl(dataset_path)
     if not rows:
@@ -277,7 +283,7 @@ def run_hf_eval(
             )
             for r in batch
         ]
-        enc = tokenizer(prompts, return_tensors="pt", padding=True).to(device)
+        enc = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False, add_special_tokens=False).to(device)
         prompt_len = enc["input_ids"].shape[1]
         with torch.no_grad():
             gen = model.generate(
