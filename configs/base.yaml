@@ -32,8 +32,9 @@ distillation:
   loss_type: "forward_kl"           # Choices: sft | forward_kl | reverse_kl | jsd
   temperature: 1.0
   kl_weight_lambda: 1.0             # L = (1 - lambda) * CE + lambda * T^2 * D(p_t^T || p_s^T)
-  chunk_size_tokens: 64             # True hidden-state chunked KL over lm_head (<0.4 GB peak)
+  chunk_size_tokens: 64             # Each [64, 151665] FP32 buffer is ~37 MiB. JSD needs several.
   learning_rate: 2.0e-5
+  weight_decay: 0.01                # Preserve the original Stage-1 AdamW default explicitly
   warmup_ratio: 0.05
   max_grad_norm: 1.0
   batch_size: 4

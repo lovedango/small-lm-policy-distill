@@ -2,9 +2,8 @@
 
 Supports two difficulty tiers:
 - `standard` (synth_v2): 2–3 step parenthesized arithmetic (preserved for backward compatibility).
-- `hard` (synth_v3): 4–6 step multi-variable dependent state chains designed to land
-  `Qwen2.5-1.5B-Instruct` squarely inside the 35%–60% pilot discrimination window while
-  keeping `Qwen2.5-7B-Instruct` >= 85%.
+- `hard` (synth_v3): 3–4 dependent states with 10–14 arithmetic operations.
+  The pilot must establish actual student and teacher accuracy.
 
 Upgrades per 5-agent audit:
 - Canonicalizes commutative operands in `seen_keys` (zero mathematical train/test_id overlap).
@@ -270,8 +269,7 @@ def _t_rlvr_03(rng: random.Random) -> RawProblem:
 
 
 # =====================================================================
-# Hard Difficulty Templates (synth_v3: 4–6 step multi-variable state chains)
-# Designed to avoid Qwen2.5-1.5B-Instruct ceiling effects (~35%–60% baseline)
+# Hard Difficulty Templates (synth_v3: 3–4 dependent states)
 # =====================================================================
 
 
@@ -766,6 +764,8 @@ def generate_full_suite(
     n_pilot: int = 64,
 ) -> dict[str, Path]:
     """Generate the full V2/V3 template-family-isolated synthetic suite."""
+    if (out_dir / "manifest.json").exists():
+        raise FileExistsError(f"Generate in a new dataset version: {out_dir}")
     set_seed(seed)
     rng = random.Random(seed)
     reg = TEMPLATE_REGISTRIES[difficulty]

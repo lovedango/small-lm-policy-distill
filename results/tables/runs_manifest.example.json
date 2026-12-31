@@ -6,13 +6,19 @@
         "outputs/eval_U_test/scored.jsonl"
       ],
       "stage2_scored": [
-        "outputs/s2_U_drgrpo_s42/scored.jsonl"
+        "outputs/s2_U_drgrpo_s42/scored.jsonl",
+        "outputs/s2_U_drgrpo_s123/scored.jsonl",
+        "outputs/s2_U_drgrpo_s2026/scored.jsonl"
       ],
       "stage2_cost": [
-        "outputs/s2_U_drgrpo_s42/cost.csv"
+        "outputs/s2_U_drgrpo_s42/cost.csv",
+        "outputs/s2_U_drgrpo_s123/cost.csv",
+        "outputs/s2_U_drgrpo_s2026/cost.csv"
       ],
       "stage2_plasticity": [
-        "outputs/s2_U_drgrpo_s42/plasticity.json"
+        "outputs/s2_U_drgrpo_s42/plasticity.json",
+        "outputs/s2_U_drgrpo_s123/plasticity.json",
+        "outputs/s2_U_drgrpo_s2026/plasticity.json"
       ]
     },
     "B_div": {
@@ -27,13 +33,19 @@
         "outputs/s1_B_div_fkl_s2026/cost.csv"
       ],
       "stage2_scored": [
-        "outputs/s2_B_div_drgrpo_s42/scored.jsonl"
+        "outputs/s2_B_div_drgrpo_s42/scored.jsonl",
+        "outputs/s2_B_div_drgrpo_s123/scored.jsonl",
+        "outputs/s2_B_div_drgrpo_s2026/scored.jsonl"
       ],
       "stage2_cost": [
-        "outputs/s2_B_div_drgrpo_s42/cost.csv"
+        "outputs/s2_B_div_drgrpo_s42/cost.csv",
+        "outputs/s2_B_div_drgrpo_s123/cost.csv",
+        "outputs/s2_B_div_drgrpo_s2026/cost.csv"
       ],
       "stage2_plasticity": [
-        "outputs/s2_B_div_drgrpo_s42/plasticity.json"
+        "outputs/s2_B_div_drgrpo_s42/plasticity.json",
+        "outputs/s2_B_div_drgrpo_s123/plasticity.json",
+        "outputs/s2_B_div_drgrpo_s2026/plasticity.json"
       ]
     }
   }

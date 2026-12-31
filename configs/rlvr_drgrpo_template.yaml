@@ -9,6 +9,8 @@ seeds: [42, 123, 2026]
 
 rollout:
   group_size_G: 8
+  # Preregistered approximate objective: sampling uses temperature/top-p, model log-probs
+  # are unwarped. Set both to 1.0 for matching distributions in a separate experiment.
   temperature: 0.7
   top_p: 0.95
   repetition_penalty: 1.0
@@ -22,8 +24,8 @@ optimization:
   max_grad_norm: 1.0
   learning_rate: 5.0e-6
   batch_size_prompts: 16            # 16 prompts x 8 rollouts = 128 trajectories per optimizer step
-  micro_batch_size: 4               # Forward/backward micro-batch (keeps peak VRAM ~10-13 GiB)
-  logp_chunk_size: 64               # Sequence chunking for -F.cross_entropy log-probs
+  micro_batch_size: 4               # Forward/backward sequences; measure actual peak in stress
+  logp_chunk_size: 64               # Active response tokens projected per chunk across the micro-batch
   lora_dropout: 0.0                 # Strictly 0.0 in RLVR to avoid step-0 eval/train KL mismatch
 
 reward:

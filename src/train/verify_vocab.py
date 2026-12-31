@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from src.common.prompting import extract_eos_token_ids
 from src.common.revisions import REVISIONS
 
 
@@ -46,6 +47,7 @@ class VocabAuditReport:
     student_id: str
     vocab_size_match: bool
     vocab_dict_exact_match: bool
+    contiguous_ids: bool
     special_tokens_match: bool
     chat_boundary_match: bool
     teacher_vocab_size: int
@@ -81,6 +83,9 @@ class MockTokenizer:
 
     def get_vocab(self) -> dict[str, int]:
         return dict(self._vocab)
+
+    def __len__(self) -> int:
+        return len(self._vocab)
 
     def encode_chat(self, system_prompt: str, user_text: str, assistant_prefix: str = "") -> list[int]:
         tokens = ["<bos>", "<sys>", *system_prompt.split()[:4], "<user>", *user_text.split(), "<assistant>"]
@@ -118,6 +123,36 @@ class HFTokenizerWrapper:
         return list(self._tok.encode(full_text, add_special_tokens=False))
 
 
+def _contiguous(vocab: dict[str, int]) -> bool:
+    return bool(vocab) and set(vocab.values()) == set(range(len(vocab)))
+
+
+def configure_generation_vocab(model: Any, tokenizer: Any) -> int:
+    """Verify actual input/output rows and restrict generation to decodable token IDs.
+
+    A dedicated pad is never sampled. Qwen's second EOS also serves as pad, so
+    the first such token is a valid response target and must remain available.
+    """
+    vocab = tokenizer.get_vocab()
+    active = len(tokenizer)
+    if len(vocab) != active or not _contiguous(vocab):
+        raise ValueError("Tokenizer IDs must cover exactly [0, len(tokenizer))")
+    head = model.get_output_embeddings().weight.size(0)
+    embedding = model.get_input_embeddings().weight.size(0)
+    if head != model.config.vocab_size or min(head, embedding) < active:
+        raise ValueError(f"Incompatible vocab: active={active}, lm_head={head}, embeddings={embedding}, config={model.config.vocab_size}")
+    eos_ids = extract_eos_token_ids(tokenizer, model)
+    pad_id = tokenizer.pad_token_id
+    if not eos_ids or any(i is None or not 0 <= i < active for i in [*eos_ids, pad_id]):
+        raise ValueError("EOS and pad tokens must belong to the active vocabulary")
+    suppressed = set(range(active, head))
+    if pad_id not in eos_ids:
+        suppressed.add(pad_id)
+    model.generation_config.suppress_tokens = sorted(suppressed) or None
+    model.generation_config.eos_token_id = sorted(eos_ids)
+    return active
+
+
 def audit_tokenizers(
     teacher: TokenizerLike,
     student: TokenizerLike,
@@ -138,11 +173,17 @@ def audit_tokenizers(
                 if len(mismatches) >= 10:
                     break
     vocab_dict_exact_match = len(mismatches) == 0
+    contiguous_ids = _contiguous(t_vocab) and _contiguous(s_vocab)
 
     special_tokens_match = (
         teacher.eos_token_id == student.eos_token_id
         and teacher.bos_token_id == student.bos_token_id
         and teacher.pad_token_id == student.pad_token_id
+        and teacher.eos_token_id is not None
+        and all(
+            i is None or 0 <= i < len(t_vocab)
+            for i in (teacher.eos_token_id, teacher.pad_token_id, teacher.bos_token_id)
+        )
     )
 
     probes = [
@@ -164,6 +205,7 @@ def audit_tokenizers(
     passed = (
         vocab_size_match
         and vocab_dict_exact_match
+        and contiguous_ids
         and special_tokens_match
         and chat_boundary_match
         and lm_head_covers_active
@@ -173,6 +215,7 @@ def audit_tokenizers(
         student_id=student_id,
         vocab_size_match=vocab_size_match,
         vocab_dict_exact_match=vocab_dict_exact_match,
+        contiguous_ids=contiguous_ids,
         special_tokens_match=special_tokens_match,
         chat_boundary_match=chat_boundary_match,
         teacher_vocab_size=len(t_vocab),

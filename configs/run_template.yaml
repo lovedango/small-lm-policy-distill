@@ -6,8 +6,8 @@ stage: "stage1_distill"             # stage1_distill | stage2_rlvr
 group: "B_div"                      # U | SFT | A | B | B_div | C
 loss_type: "forward_kl"             # sft | forward_kl | reverse_kl | jsd
 seed: 42
-dataset_version: "synth_v2_frozen"
-dataset_manifest_sha256: "<fill_from_data/frozen/manifest.json>"
+dataset_version: "synth_v3_hard"
+dataset_manifest_sha256: "<fill_from_data/frozen/synth_v3/manifest.json>"
 
 git_commit_sha: "<fill_from_git_rev-parse_HEAD>"
 teacher_model_id: "Qwen/Qwen2.5-7B-Instruct"
@@ -32,4 +32,4 @@ training:
 artifacts:
   lora_adapter_dir: "outputs/s1_Bdiv_fkl_synth_s42_20261221/adapter"
   predictions_path: "outputs/s1_Bdiv_fkl_synth_s42_20261221/predictions.jsonl"
-  load_command: "python -m src.eval.run_eval --run-yaml configs/runs/s1_Bdiv_fkl_synth_s42_20261221.yaml"
+  load_command: "python -m src.eval.run_eval --mode hf --role student --group B_div --seed 42 --adapter-dir outputs/s1_Bdiv_fkl_synth_s42_20261221/adapter --dataset data/frozen/synth_v3/valid.jsonl --out-dir outputs/eval_B_div_valid_s42"

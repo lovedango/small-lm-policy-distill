@@ -37,6 +37,9 @@ def main() -> int:
         print(f"[ERROR] Directory not found: {target_dir}")
         return 1
 
+    if out_path.exists():
+        raise FileExistsError(f"Manifest already exists. Use a new version: {out_path}")
+
     entries = []
     for file_path in sorted(target_dir.rglob("*")):
         if not file_path.is_file():
@@ -61,7 +64,8 @@ def main() -> int:
         "files": entries,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with out_path.open("x", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
     print(f"[OK] Manifest written to {out_path} ({len(entries)} files hashed).")
     return 0
 

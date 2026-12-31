@@ -5,20 +5,24 @@ Run before EVERY `git push`:
 
 Checks:
 1. Secret & credential leaks (API keys, HuggingFace tokens, private keys, accidental .env).
-2. Hardcoded personal Windows/Linux home paths inside `src/` and `configs/`.
+2. Hardcoded personal user paths in source, configs and scripts.
 3. Oversized files (> 5 MB) and banned weight/checkpoint extensions.
-4. Code style via `ruff` (if installed).
-5. Unit tests via `pytest` (if installed).
+4. Private notes and billing artifacts.
+5. Integrity of frozen manifests and data files.
+Additional checks: code style via `ruff`.
+Unit tests via `pytest`.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
+import os
 import re
-import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
@@ -33,7 +37,6 @@ SKIP_DIRS = {
     ".ruff_cache",
     "outputs",
     "checkpoints",
-    "runs",
     "local_notes",
     "wandb",
 }
@@ -61,127 +64,167 @@ TEXT_EXTS = {
     ".toml",
     ".sh",
     ".ps1",
+    ".bat",
+    ".ini",
+    ".example",
+    ".ipynb",
 }
 
 SECRET_PATTERNS = [
     ("HuggingFace token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
     ("OpenAI / API sk- key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
     ("GitHub personal token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+    ("Fine-grained GitHub token", re.compile(r"\bgithub_pat_[a-zA-Z0-9_]{20,}")),
+    (
+        "Credential assignment",
+        re.compile(
+            r"""(?im)^\s*["']?(?:hf_token|(?:[\w]+_)?api_key|password|access_token)["']?\s*[:=]\s*["']?[\w./+!@=-]{8,}"""
+        ),
+    ),
     ("Private key block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
 ]
 
 HARDCODED_PATH_PATTERNS = [
-    ("Windows user absolute path", re.compile(r"[A-Za-z]:\\Users\\")),
+    ("Windows user absolute path", re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+", re.I)),
     ("Linux/macOS user absolute path", re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+/")),
 ]
 
 
+MANIFESTS = {
+    "synth_v2": "be1e20950d2e0a63a5aed6a17e321bc211ef3937e51e9b53f4348ac6112c3f07",
+    "synth_v3": "a169e23438465316459e6ed8b5a2eee07f6be8397e89f8fce16472213acaf8a0",
+}
+
+
+def frozen_checksums(root: Path, version: str) -> dict[str, str]:
+    """Pin the manifest itself and require a complete, unchanged JSONL inventory."""
+    folder = root / "data/frozen" / version
+    path = folder / "manifest.json"
+    raw = path.read_text(encoding="utf-8")
+    if hashlib.sha256(raw.encode()).hexdigest() != MANIFESTS[version]:
+        raise ValueError(f"Changed frozen manifest: {version}")
+    files = {r["path"]: r["sha256"] for r in json.loads(raw)["files"]}
+    if set(files) != {p.relative_to(root).as_posix() for p in folder.rglob("*.jsonl")}:
+        raise ValueError(f"Changed frozen inventory: {version}")
+    for rel, digest in files.items():
+        item = root / rel
+        if item.is_symlink() or hashlib.sha256(item.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Changed frozen file: {rel}")
+    return files
+
+
+def _git(*args: str) -> bytes:
+    return subprocess.check_output(["git", *args], cwd=ROOT)
+
+
 def iter_repo_files() -> list[Path]:
-    files: list[Path] = []
-    for path in ROOT.rglob("*"):
-        if any(part in SKIP_DIRS for part in path.parts):
-            continue
-        if path.is_file():
-            files.append(path)
-    return sorted(files)
+    """Inspect tracked and unignored files without walking ignored caches or checkpoints."""
+    if (ROOT / ".git").exists():
+        names = _git("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        return sorted(ROOT / os.fsdecode(n) for n in names.split(b"\0") if n)
+    return sorted(
+        p
+        for p in ROOT.rglob("*")
+        if p.is_file()
+        and not SKIP_DIRS.intersection(p.relative_to(ROOT).parts)
+        and (not p.name.startswith(".env") or p.name == ".env.example")
+    )
 
 
-def check_files_and_secrets(files: list[Path]) -> list[str]:
-    issues: list[str] = []
-    self_path = Path(__file__).resolve()
-
-    for path in files:
-        rel = path.relative_to(ROOT).as_posix()
-
-        # 1. Accidental .env file (note: .env is gitignored, warn if present only if tracked; here check size/ext)
-        if path.name == ".env":
-            continue
-
-        # 2. Banned model weight files
-        if path.suffix.lower() in BANNED_WEIGHT_EXTS:
-            issues.append(f"[禁止上传权重文件] {rel} (请移至 outputs/ 或 checkpoints/)")
-
-        # 3. Oversized files
-        size = path.stat().st_size
-        if size > MAX_FILE_BYTES:
-            mb = size / (1024 * 1024)
-            issues.append(f"[文件过大 > 5MB] {rel} ({mb:.1f} MB，请不要直接提交到 GitHub)")
-
-        # 4. Text scan for secrets and hardcoded local paths
-        if path.resolve() == self_path or path.suffix.lower() not in TEXT_EXTS:
-            continue
-        try:
-            content = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            issues.append(f"[非 UTF-8 编码] {rel} (请转为 UTF-8 保存)")
-            continue
-
-        for label, pattern in SECRET_PATTERNS:
+def _inspect(rel: str, size: int, read_bytes) -> list[str]:
+    path = PurePosixPath(rel.lower())
+    issues = []
+    if (
+        path.name == ".env"
+        or (path.name.startswith(".env.") and path.name != ".env.example")
+        or path.suffix in {".key", ".pem", ".pfx"}
+    ):
+        return [f"[私密文件] {rel}"]
+    if any(part in {"local_notes", "private_notes"} for part in path.parts) or re.search(
+        r"(?:^|[/_.-])(?:billing|invoices?|receipts?|账单|充值)(?:[./_-]|$)", str(path)
+    ):
+        issues.append(f"[私人账单或笔记] {rel}")
+    if path.suffix in BANNED_WEIGHT_EXTS or "outputs" in path.parts or "checkpoints" in path.parts:
+        issues.append(f"[禁止上传权重或原始输出] {rel}")
+    if size > MAX_FILE_BYTES:
+        return [*issues, f"[文件过大 > 5 MiB] {rel}"]
+    data = read_bytes()
+    if b"\0" in data and path.suffix not in TEXT_EXTS:
+        return issues
+    try:
+        content = data.decode("utf-8")
+    except UnicodeDecodeError:
+        if path.suffix in TEXT_EXTS:
+            issues.append(f"[非 UTF-8 编码] {rel}")
+        return issues
+    for label, pattern in SECRET_PATTERNS:
+        if pattern.search(content):
+            issues.append(f"[疑似密钥泄露: {label}] {rel}")
+    if path.parts[0] in {"src", "configs", "scripts"}:
+        for label, pattern in HARDCODED_PATH_PATTERNS:
             if pattern.search(content):
-                issues.append(f"[疑似密钥泄露: {label}] {rel} (请立刻移到 .env 中！)")
-
-        if rel.startswith(("src/", "configs/", "scripts/")):
-            for label, pattern in HARDCODED_PATH_PATTERNS:
-                if pattern.search(content):
-                    issues.append(f"[写死本机绝对路径: {label}] {rel} (请改为相对路径或 YAML 参数)")
-
+                issues.append(f"[写死本机绝对路径: {label}] {rel}")
     return issues
 
 
-def run_optional_tool(cmd: list[str], label: str, *, python_module: str | None = None) -> tuple[bool, str]:
-    if python_module:
-        if importlib.util.find_spec(python_module) is None:
-            return True, f"[SKIP] {label}: 未安装 `{python_module}`（建议 `pip install {python_module}`）"
-        full_cmd = [sys.executable, "-m", python_module, *cmd]
-    else:
-        exe = shutil.which(cmd[0])
-        if not exe:
-            return True, f"[SKIP] {label}: 未安装 `{cmd[0]}`（建议 `pip install {cmd[0]}`）"
-        full_cmd = [exe, *cmd[1:]]
+def check_files_and_secrets(files: list[Path]) -> list[str]:
+    issues = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if path.is_symlink() or not path.resolve().is_relative_to(ROOT):
+            issues.append(f"[无法检查链接] {rel}")
+        elif path.is_file():
+            issues.extend(_inspect(rel, path.stat().st_size, path.read_bytes))
+    return issues
 
-    proc = subprocess.run(full_cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if proc.returncode != 0:
-        detail = (proc.stdout + "\n" + proc.stderr).strip()
-        return False, f"[FAIL] {label}:\n{detail}"
-    return True, f"[PASS] {label}"
+
+def check_staged() -> list[str]:
+    """Also scan staged blobs if the working copy has since been changed or removed."""
+    if not (ROOT / ".git").exists():
+        return []
+    issues = []
+    for name in _git("diff", "--cached", "--no-renames", "--name-only", "-z").split(b"\0"):
+        if not name:
+            continue
+        rel = os.fsdecode(name)
+        if rel.startswith(tuple(f"data/frozen/{v}/" for v in MANIFESTS)):
+            issues.append(f"[禁止覆盖已冻结版本] {rel}")
+            continue
+        if _git("ls-files", "--stage", "--", ":(literal)" + rel):
+            size = int(_git("cat-file", "-s", ":" + rel))
+            issues.extend(_inspect(rel, size, lambda rel=rel: _git("cat-file", "blob", ":" + rel)))
+    return issues
+
+
+def run_tool(module: str, args: list[str]) -> bool:
+    if importlib.util.find_spec(module) is None:
+        print(f"[FAIL] Missing {module}. Install requirements.txt")
+        return False
+    proc = subprocess.run([sys.executable, "-m", module, *args], cwd=ROOT)
+    print(f"[{'PASS' if not proc.returncode else 'FAIL'}] {module}", flush=True)
+    return proc.returncode == 0
 
 
 def main() -> int:
-    print("=== Public GitHub Repo Pre-Push Check ===")
-    files = iter_repo_files()
-    issues = check_files_and_secrets(files)
-
-    # Ensure `.env` is never accidentally git-tracked in a public repo
-    if (ROOT / ".git").exists():
-        tracked_env = subprocess.run(
-            ["git", "ls-files", ".env"],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if tracked_env.stdout.strip():
-            issues.append("[致命泄露] `.env` 已被 Git 追踪！请立即运行 `git rm --cached .env` 并轮换密钥。")
-
-    if issues:
-        print(f"[FAIL] 发现 {len(issues)} 项仓库规范/安全问题：")
-        for item in issues:
-            print(f"  - {item}")
-    else:
-        print(f"[PASS] 安全与体积检查通过（共扫描 {len(files)} 个文件，无密钥、无大文件、无写死路径）")
-
-    ruff_ok, ruff_msg = run_optional_tool(["ruff", "check", "src", "scripts", "tests"], "Ruff 代码规范检查")
-    print(ruff_msg)
-
-    pytest_ok, pytest_msg = run_optional_tool([], "Pytest 单元测试", python_module="pytest")
-    print(pytest_msg)
-
-    if issues or not ruff_ok or not pytest_ok:
-        print("\n[BLOCKED] 请先修复上述问题，再执行 git push。")
+    print("=== Public GitHub Repo Pre-Push Check ===", flush=True)
+    try:
+        files = iter_repo_files()
+        issues = check_files_and_secrets(files) + check_staged()
+        for version in MANIFESTS:
+            frozen_checksums(ROOT, version)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"[BLOCKED] Verification incomplete: {exc}")
         return 1
-
-    print("\n[PASS] 所有检查通过！可以安全执行 git push。")
+    if issues:
+        for issue in sorted(set(issues)):
+            print("[BLOCKED]", issue)
+        return 1
+    print(f"[PASS] 5 repository rules ({len(files)} paths, 2 frozen manifests)", flush=True)
+    lint_ok = run_tool("ruff", ["check", "src", "scripts", "tests"])
+    tests_ok = run_tool("pytest", ["-o", "addopts=", "-q"])
+    if not lint_ok or not tests_ok:
+        return 1
+    print("[PASS] Repository checks passed.")
     return 0
 
 

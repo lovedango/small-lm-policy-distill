@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import random
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from src.data.load_public import (
+    _load_hf_dataset,
     _mock_raw_rows,
     build_gsm8k_items,
     build_svamp_items,
     extract_first_step_equation,
     extract_gsm8k_gold_answer,
+    main,
     perturb_intermediate_value,
 )
 
@@ -52,3 +59,39 @@ def test_gsm8k_paired_3cond_prefix_and_svamp() -> None:
     assert len(svamp_items) == 2
     assert svamp_items[0].gold_answer == "21"
     assert svamp_items[1].gold_answer == "6"
+
+
+def test_gsm8k_complete_numeric_fields_and_first_step_only() -> None:
+    assert extract_gsm8k_gold_answer(r"#### \$1,200.50") == "1200.5"
+    for answer in ["1,20", "12,34,567", "20 or 18", "1.2.3", "1/3", "1200e2"]:
+        assert extract_gsm8k_gold_answer("#### " + answer) is None
+    assert extract_first_step_equation("First 1,000 + 200 = 1,200.") == ("1,000 + 200", 1200)
+    assert extract_first_step_equation("<< 1,000 + 200 = 1,200 >>") == ("1,000 + 200", 1200)
+    assert extract_first_step_equation("<<0.1*10=1>>") == ("0.1*10", 1)
+    for first in ["1,0*2=20", "1+1=3", "3/2=1.5", "1/0=1", "20=20", "2**4=16", "12*100=1,20"]:
+        assert extract_first_step_equation(f"<<{first}>> followed by <<40+2=42>>") is None
+    with pytest.raises(ValueError, match="gsm8k_0001"):
+        build_gsm8k_items([{"question": "Test", "answer": "#### 1,20"}])
+    with pytest.raises(ValueError, match="svamp_0001"):
+        build_svamp_items([{"Body": "No question", "Question": None, "Answer": 0}])
+
+
+def test_mock_benchmark_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["load_public", "--mock", "--benchmark", "svamp", "--out-dir", str(tmp_path)])
+    assert main() == 0
+    assert sorted(p.name for p in tmp_path.glob("*.jsonl")) == ["svamp_test.jsonl"]
+
+
+def test_public_revisions_and_splits(monkeypatch: pytest.MonkeyPatch) -> None:
+    def load_dataset(repository, *args, split, revision):
+        return [dict(repo=repository, config=args, split=split, revision=revision)]
+
+    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(load_dataset=load_dataset))
+    assert _load_hf_dataset("gsm8k") == [
+        dict(repo="openai/gsm8k", config=("main",), split="test",
+             revision="740312add88f781978c0658806c59bc2815b9866")
+    ]
+    assert _load_hf_dataset("svamp") == [
+        dict(repo="ChilleD/SVAMP", config=(), split="train+test",
+             revision="5e0bf1e5e7c0e9c4bc39180d224f41f3f801b7ef")
+    ]

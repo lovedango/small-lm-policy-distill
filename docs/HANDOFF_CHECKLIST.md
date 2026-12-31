@@ -11,11 +11,12 @@
 
 ## 阶段 1：小试校准（64–128 题）定量 Go/No-Go 门控
 - [x] 已完成公开基准加载器 `src/data/load_public.py`（SVAMP / GSM8K + 256 题公开 `bad_prefix` 构造）。
-- [x] 已完成小试自动门控脚本 `src/eval/pilot_audit.py` 与配对统计检验 `src/eval/stats.py`（McNemar + 10,000 次按题配对 bootstrap）。
+- [x] 已完成小试自动门控脚本 `src/eval/pilot_audit.py` 与配对统计检验 `src/eval/stats.py`（McNemar + 10,000 次按种子与题目交叉配对 bootstrap）。
 - [x] 已完成阶段 1 离线采样器 `src/train/generate_trajectories.py`、五路线蒸馏主程序 `src/train/run_distill.py` 及云端实操手册 `docs/CLOUD_RUNBOOK.md`。
 - [ ] **教师能力**（上云端 L40S 实跑）：合成小试题 `Final-Acc >= 85%`，截断率 `<= 3%`。
 - [ ] **学生区分度**（上云端 L40S 实跑）：初始学生 `Final-Acc` 落在 **25%–65%**，截断率不高于 5%。
-- [ ] **教师错误前缀行为审计**（上云端 L40S 实跑）：64 题 `bad_prefix` 下，教师 `Final-Acc >= 70%` 且 `Error-Prop <= 20%`，截断率不高于 5%。
+- [ ] **输出长度**（三状态小试）：教师和学生分别核对全部 192 条及无前缀 64 条，最近秩 P95 均不超过 240 token。缺失或非法长度不可放行。
+- [ ] **教师错误前缀行为审计**（上云端 L40S 实跑）：64 题 `bad_prefix` 下，教师 `Final-Acc >= 70%`，显式纠错并答对的比例至少 50% 且不低于隐式重算答对比例，`Error-Prop <= 20%`，截断率不高于 5%。
 - [ ] **评分器人工抽检**：30 题人工抽检与 `score.py` 自动判定一致率 `>= 98%`。
 - [ ] **显存与预算闭环**：C 组在线流程连续 10 步无 OOM，另通过 C 组和 RLVR 压测，各记录峰值显存均大于 0 且不超过 42 GiB，`cost.csv` 6 个核心指标齐全。
 

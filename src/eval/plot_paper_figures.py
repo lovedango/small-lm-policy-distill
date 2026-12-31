@@ -4,7 +4,7 @@ Polished per 5-agent audit:
 - Excludes Teacher `T` from the student Pareto curve and plots `T` as a horizontal dashed upper-bound
   reference line (prevents `T=(0h, 90%)` from dominating all student routes).
 - Adds SD error bars (`yerr`) to Fig. 3(a) Pre/Post-RLVR bars.
-- Lifts Fig. 2 title (`pad=20`) so legend never overlaps title, and staggers Fig. 3(b) annotations.
+- Lifts Fig. 2 title (`pad=22`) so legend never overlaps title, and staggers Fig. 3(b) annotations.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def _pair_val(entry: dict[str, Any], key: str) -> tuple[float, float]:
     val = entry.get(key)
     if isinstance(val, (list, tuple)) and len(val) == 2:
         return float(val[0]), float(val[1])
-    return 0.0, 0.0
+    return float("nan"), 0.0
 
 
 def render_figures(plot_data: dict[str, Any], out_dir: Path) -> list[Path]:
@@ -166,7 +166,7 @@ def render_figures(plot_data: dict[str, Any], out_dir: Path) -> list[Path]:
 
     # Panel (b): Student Compute-Performance Pareto Frontier (Teacher T drawn as dashed upper bound)
     teacher_row = next((r for r in routes if r["route"] == "T"), None)
-    student_routes = [r for r in routes if r["route"] != "T"]
+    student_routes = [r for r in routes if r["route"] != "T" and r.get("bad_strict_rec") is not None]
     pts = [(r["route"], float(r["gpu_hours"]), _pair_val(r, "bad_strict_rec")[0]) for r in student_routes]
     frontier = compute_pareto_frontier(pts)
     frontier_names = {p[0] for p in frontier}
@@ -195,7 +195,7 @@ def render_figures(plot_data: dict[str, Any], out_dir: Path) -> list[Path]:
             label="Student Pareto Frontier",
             zorder=3,
         )
-    if teacher_row is not None:
+    if teacher_row is not None and teacher_row.get("bad_strict_rec") is not None:
         t_perf = _pair_val(teacher_row, "bad_strict_rec")[0]
         ax2.axhline(t_perf, linestyle=":", color=PALETTE["amber"], linewidth=1.2, label=f"Teacher 7B ({t_perf:.1f}%)")
 

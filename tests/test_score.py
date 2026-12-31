@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from src.common.io_utils import write_jsonl
 from src.eval.score import (
     aggregate_scores,
+    detect_explicit_correction,
     extract_boxed_answer,
     normalize_number,
+    score_files,
     score_single_item,
     strict_final_answer_reward,
 )
@@ -158,3 +163,67 @@ def test_aggregate_scores_separates_id_and_ood_splits() -> None:
     assert "by_split" in summary
     assert summary["by_split"]["test_id"]["bad_prefix"]["strict_recovery_rate"] == 1.0
     assert summary["by_split"]["test_ood"]["bad_prefix"]["error_prop_rate"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("text", "gold", "wrong"),
+    [
+        ("20, not 18.", 20, 18),
+        ("Correction: Step 1 is £1,200.00, not £1,198.", 1200, 1198),
+        (r"Wait, s1 = 12 * 100 = \$1{,}200, not \$1,198.", 1200, 1198),
+        ("Actually, it's −20, not −18.", -20, -18),
+        ("Correction: −18 => −20.", -20, -18),
+        ("Correction: not 18 but 20.", 20, 18),
+    ],
+)
+def test_numeric_correction_boundaries(text: str, gold: int, wrong: int) -> None:
+    assert detect_explicit_correction(text, gold, wrong)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Actually, it's 20.5.",
+        "18 -> 20.5",
+        "Correction: 20 = 18.",
+        "Correction: 20, 18.",
+        "Correction: 20 is wrong.",
+        "Correction: 12 + 8 = 20, 18.",
+        "Correction: 20. Correction: 18.",
+        "Correction: 20. Actually, not 20.",
+        "20, not 180.",
+        "20 or 18.",
+        "20, not 18, actually 18.",
+    ],
+)
+def test_ambiguous_or_retracted_corrections(text: str) -> None:
+    assert not detect_explicit_correction(text, 20, 18)
+
+
+def test_final_box_currency_precision_and_malformed_tail() -> None:
+    for text in [
+        r"\boxed {€1,200.00}",
+        r"\boxed{\text{\$1{,}200}}",
+        r"\boxed{1,200.00.}",
+        r"\boxed{£1,200}",
+    ]:
+        assert strict_final_answer_reward(text, 1200) == 1.0
+    assert normalize_number("-$1,200") == "-1200"
+    assert normalize_number("120000000000000000000000000001") != normalize_number("120000000000000000000000000000")
+    for text in [r"\boxed{55} then \boxed {18", r"\boxed{55 or}", r"\boxed{55\text{ or}}", r"\boxed{5,5}"]:
+        assert strict_final_answer_reward(text, 55) == 0.0
+
+
+def test_score_files_pairs_keys_and_rejects_mixed_runs(tmp_path: Path) -> None:
+    first = _make_pred(r"\boxed{55}")
+    second = dict(first, question_id="second")
+    data = write_jsonl(tmp_path / "data.jsonl", [BAD_PREFIX_ITEM, dict(BAD_PREFIX_ITEM, question_id="second")])
+    pred = tmp_path / "pred.jsonl"
+    records, _ = score_files(data, write_jsonl(pred, [second, first]))
+    assert [r.question_id for r in records] == ["synth_0001", "second"]
+    for field, value in [("seed", 123), ("run_id", "other"), ("group", "A"), ("is_truncated", "False")]:
+        with pytest.raises(ValueError):
+            score_files(data, write_jsonl(pred, [first, dict(second, **{field: value})]))
+    for invalid in [[first], [first, first], [first, dict(second, question_id="extra")]]:
+        with pytest.raises(ValueError):
+            score_files(data, write_jsonl(pred, invalid))

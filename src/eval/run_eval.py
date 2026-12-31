@@ -11,7 +11,7 @@ Fills the critical Step-3 Pilot & Public Benchmark evaluation gap:
 Usage:
     # Local CPU mock check:
     python -m src.eval.run_eval --mock --role teacher --group T \
-        --dataset data/samples/sample_12.jsonl --out-dir outputs/eval_T_mock
+        --dataset data/samples/sample_12_schema.jsonl --out-dir outputs/eval_T_mock
 
     # Cloud 48GB GPU Pilot & Public Eval:
     python -m src.eval.run_eval --mode hf --config configs/base.yaml --role teacher --group T \
@@ -33,13 +33,14 @@ from typing import Any
 
 import yaml
 
-from src.common.io_utils import read_jsonl, sha256_file, write_jsonl
+from src.common.io_utils import ensure_new_run, read_jsonl, sha256_file, write_jsonl
 from src.common.prompting import extract_eos_token_ids, format_chat_prompt, trim_generated_ids
 from src.common.revisions import REVISIONS
 from src.common.schemas import GroupType, PredictionItem
 from src.common.seed import set_seed
 from src.eval.score import score_files
 from src.train.run_distill import _maybe_export_run_yaml
+from src.train.verify_vocab import configure_generation_vocab
 
 
 def _git_sha() -> str:
@@ -84,6 +85,9 @@ def run_mock_eval(
     export_config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Deterministic local CPU mock evaluator writing all 5 standard evaluation artifacts."""
+    ensure_new_run(out_dir)
+    if (role == "teacher") != (group == "T"):
+        raise ValueError("Teacher must use group T and vice versa")
     t0 = time.perf_counter()
     set_seed(seed)
     rows = read_jsonl(dataset_path)
@@ -91,7 +95,7 @@ def run_mock_eval(
         raise ValueError(f"Empty dataset: {dataset_path}")
 
     date_tag = datetime.now().strftime("%Y%m%d")
-    run_id = f"eval_{group}_{dataset_path.stem}_s{seed}_{date_tag}"
+    run_id = f"eval_mock_{group}_{dataset_path.stem}_s{seed}_{date_tag}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     preds: list[dict[str, Any]] = []
@@ -163,6 +167,7 @@ def run_mock_eval(
         "eval_summary": summary,
         "artifacts": {
             "predictions_path": pred_path.as_posix(),
+            "predictions_sha256": sha256_file(pred_path),
             "scored_path": (out_dir / "scored.jsonl").as_posix(),
             "summary_path": (out_dir / "summary.json").as_posix(),
             "cost_csv_path": cost_path.as_posix(),
@@ -182,6 +187,24 @@ def run_mock_eval(
     }
 
 
+def _verify_adapter(adapter: Path, group: str, seed: int, model_id: str, config_sha: str) -> str:
+    """Bind a project checkpoint to its actual training run, including RLVR from U."""
+    source = yaml.safe_load((adapter.parent / "run.yaml").read_text(encoding="utf-8"))
+    stage = source["stage"]
+    if stage not in {"stage1_distill", "stage2_rlvr"} or (group == "U" and stage != "stage2_rlvr"):
+        raise ValueError("Invalid checkpoint stage for this group")
+    if source.get("init_group", source.get("group")) != group or source["seed"] != seed:
+        raise ValueError("Adapter group/seed mismatch")
+    if source["base_config_sha256"] != config_sha:
+        raise ValueError("Adapter training configuration mismatch")
+    if source["student_base_model_id"] != model_id:
+        raise ValueError("Adapter base model mismatch")
+    for key, name in (("model", "adapter_model.safetensors"), ("config", "adapter_config.json")):
+        if sha256_file(adapter / name) != source["artifacts"][f"adapter_{key}_sha256"]:
+            raise ValueError(f"Changed adapter {key}")
+    return stage
+
+
 def run_hf_eval(
     *,
     config_path: Path,
@@ -198,10 +221,24 @@ def run_hf_eval(
     """High-throughput GPU evaluation for Teacher (T), Initial Student (U), or LoRA adapters."""
     if (role == "teacher") != (group == "T"):
         raise ValueError("Teacher must use group T and vice versa")
-    if (adapter_dir is None) != (group in {"U", "T"}):
-        raise ValueError("Trained groups require an adapter, U and T forbid adapters")
+    ensure_new_run(out_dir)
+    if role not in {"teacher", "student"}:
+        raise ValueError("Invalid role")
+    if adapter_dir is None and group not in {"U", "T"}:
+        raise ValueError("Trained groups require an adapter")
+    if group == "T" and adapter_dir is not None:
+        raise ValueError("Teacher cannot use a student adapter")
+    if any(x is not None and x <= 0 for x in (batch_size, max_new_tokens)):
+        raise ValueError("Positive batch size and generation limit required")
     if adapter_dir is not None and not adapter_dir.is_dir():
         raise FileNotFoundError(f"Adapter directory not found: {adapter_dir}")
+
+    cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    is_teacher = role == "teacher"
+    model_id = str(cfg["models"]["teacher_id"] if is_teacher else cfg["models"]["student_id"])
+    source_stage = "baseline"
+    if adapter_dir is not None:
+        source_stage = _verify_adapter(adapter_dir, group, seed, model_id, sha256_file(config_path))
 
     try:
         import torch
@@ -215,9 +252,6 @@ def run_hf_eval(
         ) from err
 
     set_seed(seed)
-    cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    is_teacher = role == "teacher"
-    model_id = str(cfg["models"]["teacher_id"] if is_teacher else cfg["models"]["student_id"])
     dtype = torch.bfloat16 if cfg["models"].get("dtype", "bfloat16") == "bfloat16" else torch.float16
     attn_impl = str(cfg["models"].get("attn_implementation", "sdpa"))
     sys_prompt = str(cfg["prompting"]["system_prompt"])
@@ -235,6 +269,8 @@ def run_hf_eval(
     eff_bs = batch_size or int(
         cfg["distillation"].get("teacher_eval_batch_size", 32) if is_teacher else cfg["distillation"].get("eval_batch_size", 64)
     )
+    if eff_bs <= 0 or eff_max_new <= 0 or rep_pen != 1.0:
+        raise ValueError("Expected positive batch size, length and repetition_penalty=1.0")
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=REVISIONS.get(model_id))
@@ -244,7 +280,7 @@ def run_hf_eval(
 
     base_model = AutoModelForCausalLM.from_pretrained(
         model_id, revision=REVISIONS.get(model_id),
-        torch_dtype=dtype,
+        dtype=dtype,
         low_cpu_mem_usage=True,
         attn_implementation=attn_impl,
     ).to(device)
@@ -254,7 +290,7 @@ def run_hf_eval(
         model = base_model.eval()
     model.config.use_cache = True
     eos_ids = extract_eos_token_ids(tokenizer, model)
-    model.generation_config.suppress_tokens = list(range(len(tokenizer), model.config.vocab_size)) or None
+    active_vocab = configure_generation_vocab(model, tokenizer)
 
     rows = read_jsonl(dataset_path)
     if not rows:
@@ -265,7 +301,7 @@ def run_hf_eval(
     t0 = time.perf_counter()
 
     date_tag = datetime.now().strftime("%Y%m%d")
-    run_id = f"eval_{group}_{dataset_path.stem}_s{seed}_{date_tag}"
+    run_id = f"eval_{source_stage}_{group}_{dataset_path.stem}_s{seed}_{date_tag}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     preds: list[dict[str, Any]] = []
@@ -290,6 +326,7 @@ def run_hf_eval(
                 **enc,
                 max_new_tokens=eff_max_new,
                 do_sample=False,
+                logits_to_keep=1,
                 temperature=None,
                 top_p=None,
                 top_k=None,
@@ -349,6 +386,10 @@ def run_hf_eval(
     run_record = {
         "run_id": run_id,
         "stage": "eval",
+        "source_stage": source_stage,
+        "base_config_sha256": sha256_file(config_path),
+        "eval_batch_size": eff_bs,
+        "active_vocab_size": active_vocab,
         "group": group,
         "role": role,
         "model_id": model_id,
@@ -364,6 +405,7 @@ def run_hf_eval(
         "eval_summary": summary,
         "artifacts": {
             "predictions_path": pred_path.as_posix(),
+            "predictions_sha256": sha256_file(pred_path),
             "scored_path": (out_dir / "scored.jsonl").as_posix(),
             "summary_path": (out_dir / "summary.json").as_posix(),
             "cost_csv_path": cost_path.as_posix(),
@@ -392,11 +434,15 @@ def main() -> int:
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--export-config-dir", type=Path, default=None)
-    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--batch-size", "--eval-batch-size", type=int, default=None)
     parser.add_argument("--max-new-tokens", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
+    if args.mock and args.mode == "hf":
+        parser.error("--mock conflicts with --mode hf")
+    if args.mode == "mock" and args.adapter_dir is not None:
+        parser.error("Evaluating adapters requires --mode hf")
     if args.mock or args.mode == "mock":
         res = run_mock_eval(
             dataset_path=args.dataset,

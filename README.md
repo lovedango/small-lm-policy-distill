@@ -12,7 +12,7 @@ Controlled empirical & diagnostic codebase for studying **offline teacher trajec
 
 ## GPUFree L40S
 
-Use the [staged cloud guide](docs/CLOUD_RUNBOOK.md) to clone the repository or use the matching offline archive. See the [pre-GPU audit](docs/PRE_GPU_AUDIT.md) for validation results and limitations. Start with the pilot and the separate memory stress test. CPU mock results cannot validate GPU readiness.
+Use the [staged cloud guide](docs/CLOUD_RUNBOOK.md) to clone the repository or use the matching offline archive. See the [pre-GPU verification](docs/pre_gpu_fix_verification.md) for validation results and limitations. Start with the pilot and the separate memory stress test. CPU mock results cannot validate GPU readiness.
 
 ## Repository Layout & Ownership
 
@@ -53,10 +53,11 @@ python -m venv .venv
 # Linux / macOS:      source .venv/bin/activate
 
 pip install -r requirements.txt
-cp .env.example .env   # Fill local tokens only; .env is gitignored
+# Optional on a fresh checkout only. Existing shell values take priority over .env.
+# cp .env.example .env
 ```
 
-### 2. Stage-0 End-to-End Verification (Local CPU, < 5 seconds)
+### 2. Stage-0 End-to-End Verification (Local CPU, fresh output directory)
 
 ```bash
 # 1. Generate 12-item Stage-0 paired smoke dataset
@@ -86,7 +87,7 @@ python scripts/sync_github.py -m "feat: describe your update"
 
 - **No weights or private billing in Git**: Model checkpoints are hosted separately (e.g., HuggingFace Hub / archival storage); `cost.csv` logs hardware-neutral metrics (`gen_tokens`, `teacher_fwd_tokens`, `sup_tokens`, `opt_steps`, `peak_vram_gb`, `gpu_seconds`).
 - **Frozen datasets**: Every official dataset split is frozen prior to hyperparameter tuning and recorded via `scripts/make_manifest.py` (SHA-256 hashes).
-- **Pre-registered seeds**: Main results use 3 fixed seeds (`42`, `123`, `2026`) with paired statistical tests (`McNemar` + 10,000-resample clustered paired bootstrap).
+- **Pre-registered seeds**: Main results use 3 fixed seeds (`42`, `123`, `2026`) with paired statistical tests (`McNemar` + 10,000-resample crossed seed/question paired bootstrap).
 
 ---
 

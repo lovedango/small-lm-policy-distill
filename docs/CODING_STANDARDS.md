@@ -71,7 +71,7 @@ small-lm-policy-distill/
 ```
 
 示例：`s1_Bdiv_fkl_synth_s42_20261221`、`s2_Bdiv_drgrpo_synth_s42_20261225`。
-每次运行将配置写入 `configs/runs/<run_id>.yaml`（含 `git_commit_sha` 与 `dataset_manifest_sha256`），将算力开销追加至 `results/tables/cost_ledger.csv`。
+云端以各任务目录内的 run.yaml 为准。需要导出时，使用 --export-config-dir 将配置写入 `configs/runs/<run_id>.yaml`（含 `git_commit_sha` 与 `dataset_manifest_sha256`），将算力开销追加至 `results/tables/cost_ledger.csv`。
 
 ---
 
@@ -95,4 +95,4 @@ small-lm-policy-distill/
 
 1. 代码只通过 GitHub 同步，不在算力机私自魔改不提交。
 2. 合成数据通过固定种子脚本在云端复现并用 `manifest.json` 校验 SHA-256；大权重与原始预测放 `outputs/`，不推 GitHub。
-3. 释放算力机前确保 `run.yaml`、`cost_ledger.csv` 与汇总表已 `git push`，大权重已拷出备份。
+3. 释放算力机前按云端手册下载备份并核对 SHA-256。只在开发机复核后发布脱敏配置、算力台账和汇总表。

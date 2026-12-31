@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import math
 import subprocess
 import time
@@ -25,18 +24,19 @@ from typing import Any, Literal
 import numpy as np
 import yaml
 
-from src.common.io_utils import read_jsonl, sha256_file, write_jsonl
+from src.common.io_utils import ensure_new_run, read_jsonl, sha256_file, training_rows, write_jsonl
 from src.common.prompting import extract_eos_token_ids, format_chat_prompt, trim_generated_ids
 from src.common.revisions import REVISIONS
 from src.common.schemas import PredictionItem
 from src.common.seed import set_seed
-from src.eval.score import score_files
+from src.eval.score import score_files, strict_final_answer_reward
+from src.train.generate_trajectories import generation_protocol, load_trajectory_metadata
 from src.train.losses import (
     LossType,
     chunked_distillation_loss_numpy,
     hidden_chunked_distillation_backward_torch,
 )
-from src.train.verify_vocab import HFTokenizerWrapper, audit_tokenizers
+from src.train.verify_vocab import HFTokenizerWrapper, audit_tokenizers, configure_generation_vocab
 
 TrainGroup = Literal["SFT", "A", "B", "B_div", "C"]
 
@@ -83,6 +83,8 @@ class _EpochSampler:
         self._order: list[int] = []
 
     def next_batch(self, batch_size: int) -> list[int]:
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
         out: list[int] = []
         while len(out) < batch_size:
             if not self._order:
@@ -104,10 +106,10 @@ def _pack_right_padded_batch(
     seqs: list[list[int]] = []
     masks: list[list[int]] = []
     for p_ids, r_ids in pairs:
-        combined = (p_ids + r_ids)[:max_length]
-        resp_mask = ([0] * len(p_ids) + [1] * len(r_ids))[:max_length]
-        seqs.append(combined)
-        masks.append(resp_mask)
+        if not p_ids or not r_ids or len(p_ids) + len(r_ids) > max_length:
+            raise ValueError(f"Empty or oversized prompt/response: {len(p_ids)}+{len(r_ids)}, limit {max_length}")
+        seqs.append(p_ids + r_ids)
+        masks.append([0] * len(p_ids) + [1] * len(r_ids))
 
     max_len = max(len(s) for s in seqs)
     bs = len(seqs)
@@ -127,12 +129,57 @@ def _pack_right_padded_batch(
 def _load_offline_gen_cost(trajectories_path: Path | None, offline_pool: list[dict[str, Any]]) -> tuple[int, float, dict[str, Any]]:
     if trajectories_path is None:
         return 0, 0.0, {}
-    meta_path = trajectories_path.with_suffix(".meta.json")
-    if meta_path.is_file():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        return int(meta.get("attempted_gen_tokens", 0)), float(meta.get("gpu_seconds", 0.0)), meta
-    fallback_toks = sum(int(r.get("output_tokens", 0)) for r in offline_pool)
-    return fallback_toks, 0.0, {}
+    meta = load_trajectory_metadata(trajectories_path, offline_pool)
+    return int(meta["attempted_gen_tokens"]), float(meta["gpu_seconds"]), meta
+
+
+def _validate_offline_rows(
+    rows: list[dict[str, Any]],
+    meta: dict[str, Any],
+    train_rows: list[dict[str, Any]],
+    tokenizer: Any,
+    eos_ids: set[int],
+) -> None:
+    """Do not retokenize partial responses or silently train on artificial pad tokens."""
+    questions = {str(r["question_id"]): r for r in train_rows}
+    k = meta["num_samples_per_question"]
+    n_attempts = len(questions) * k
+    if len(questions) != len(train_rows) or k <= 0 or n_attempts != meta["attempted_trajectories"]:
+        raise ValueError("Duplicate training questions or incomplete trajectory coverage")
+    if meta["group"] == "B_div" and k < 2:
+        raise ValueError("B_div requires at least two samples per question")
+    is_sft = meta["group"] == "SFT"
+    if meta["filter_correct"] != is_sft:
+        raise ValueError("Only SFT trajectories must be filtered")
+    seen: set[tuple[str, int]] = set()
+    active = len(tokenizer)
+    limit = meta["generation"]["max_new_tokens"]
+    for row in rows:
+        key = (str(row["question_id"]), row["traj_idx"])
+        question = questions.get(key[0])
+        if (
+            key in seen or not 0 <= key[1] < k or question is None
+            or any(row[name] != question[name] for name in ("question", "gold_answer", "template_id"))
+            or row["source_group"] != meta["group"] or row["source_model_id"] != meta["source_model_id"]
+            or row["training_step"] != 0
+        ):
+            raise ValueError(f"Duplicate or mismatched offline trajectory: {key}")
+        seen.add(key)
+        ids = row["response_token_ids"]
+        if not isinstance(ids, list) or not 0 < len(ids) <= limit or any(
+            type(tok) is not int or not 0 <= tok < active for tok in ids
+        ):
+            raise ValueError(f"Invalid offline token IDs: {key}")
+        trimmed, truncated = trim_generated_ids(
+            ids, eos_ids=eos_ids, pad_token_id=tokenizer.pad_token_id, max_new_tokens=limit
+        )
+        if (
+            trimmed != ids or truncated != row["is_truncated"] or (not truncated and ids[-1] not in eos_ids)
+            or tokenizer.decode(ids, skip_special_tokens=True) != row["response_text"]
+        ):
+            raise ValueError(f"Offline EOS, padding, truncation or decoded text mismatch: {key}")
+        if is_sft and not strict_final_answer_reward(row["response_text"], question["gold_answer"], is_truncated=truncated):
+            raise ValueError(f"Incorrect or truncated response in SFT trajectories: {key}")
 
 
 def _maybe_export_run_yaml(run_yaml_path: Path, run_id: str, export_dir: Path | None) -> None:
@@ -140,7 +187,15 @@ def _maybe_export_run_yaml(run_yaml_path: Path, run_id: str, export_dir: Path | 
         return
     export_dir.mkdir(parents=True, exist_ok=True)
     target = export_dir / f"{run_id}.yaml"
-    target.write_text(run_yaml_path.read_text(encoding="utf-8"), encoding="utf-8")
+    if target.parent != export_dir or target.name != f"{run_id}.yaml":
+        raise ValueError("run_id must be a single filename component")
+    contents = run_yaml_path.read_bytes()
+    try:
+        with target.open("xb") as f:
+            f.write(contents)
+    except FileExistsError:
+        if target.read_bytes() != contents:
+            raise
 
 
 def run_mock_distill(
@@ -160,8 +215,9 @@ def run_mock_distill(
     refresh_interval_steps: int = 2,
 ) -> dict[str, Any]:
     """Run deterministic CPU mock distillation for any Stage-1 route under exact token budget."""
-    if target_sup_tokens <= 0:
-        raise ValueError("target_sup_tokens must be > 0")
+    ensure_new_run(out_dir)
+    if target_sup_tokens <= 0 or refresh_interval_steps <= 0:
+        raise ValueError("target_sup_tokens and refresh_interval_steps must be > 0")
 
     t0 = time.perf_counter()
     set_seed(seed)
@@ -228,7 +284,7 @@ def run_mock_distill(
             student_logits=student_logits,
             teacher_logits=teacher_logits,
             target_ids=target_ids,
-            response_mask=resp_mask,
+            response_mask=resp_mask * (resp_mask.cumsum().reshape(resp_mask.shape) <= target_sup_tokens - sup_tokens),
             loss_type=effective_loss,
             temperature=temperature,
             kl_weight_lambda=kl_weight_lambda,
@@ -406,11 +462,13 @@ def run_hf_distill(
             "Use `--mock` locally or install GPU packages on the Linux L40S server."
         ) from err
 
+    ensure_new_run(out_dir)
+    train_rows = training_rows(train_dataset, stage="train")
     set_seed(seed)
     cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     effective_loss: LossType = "sft" if group == "SFT" else loss_type
 
-    eff_target_tokens = int(target_sup_tokens or cfg["distillation"].get("target_supervised_tokens", 0))
+    eff_target_tokens = int(target_sup_tokens if target_sup_tokens is not None else cfg["distillation"].get("target_supervised_tokens", 0))
     if eff_target_tokens <= 0:
         raise ValueError("target_supervised_tokens must be > 0 (pass --target-sup-tokens or set in configs/base.yaml).")
 
@@ -418,12 +476,11 @@ def run_hf_distill(
     student_id = str(cfg["models"]["student_id"])
     dtype = torch.bfloat16 if cfg["models"].get("dtype", "bfloat16") == "bfloat16" else torch.float16
     attn_impl = str(cfg["models"].get("attn_implementation", "sdpa"))
-    sys_prompt = str(cfg["prompting"]["system_prompt"])
-    prefix_mode = cfg["prompting"].get("prefix_mode", "assistant_prefill")
-    eff_max_new = max_new_tokens or int(cfg["prompting"].get("max_new_tokens_synth", 320))
-    samp_temp = float(cfg["prompting"].get("sampling_temperature", 0.7))
-    samp_top_p = float(cfg["prompting"].get("sampling_top_p", 0.95))
-    rep_pen = float(cfg["prompting"].get("repetition_penalty", 1.0))
+    eff_max_new = max_new_tokens if max_new_tokens is not None else int(cfg["prompting"].get("max_new_tokens_synth", 320))
+    source_id = teacher_id if group in {"A", "SFT"} else student_id
+    protocol = generation_protocol(cfg, source_id, eff_max_new)
+    prefix_mode = protocol["prefix_mode"]
+    rep_pen = protocol["repetition_penalty"]
 
     eff_temp = temperature if temperature is not None else float(cfg["distillation"].get("temperature", 1.0))
     eff_lambda = kl_weight_lambda if kl_weight_lambda is not None else float(cfg["distillation"].get("kl_weight_lambda", 1.0))
@@ -431,37 +488,49 @@ def run_hf_distill(
     eff_lr = learning_rate if learning_rate is not None else float(cfg["distillation"].get("learning_rate", 2e-5))
     warmup_ratio = float(cfg["distillation"].get("warmup_ratio", 0.05))
     max_grad_norm = float(cfg["distillation"].get("max_grad_norm", 1.0))
-    eff_bs = batch_size or int(cfg["distillation"].get("batch_size", 4))
-    eff_eval_bs = eval_batch_size or int(cfg["distillation"].get("eval_batch_size", 64))
-    eff_gen_bs = gen_batch_size or int(cfg["distillation"].get("gen_batch_size", 32))
+    weight_decay = float(cfg["distillation"].get("weight_decay", 0.01))
+    eff_bs = batch_size if batch_size is not None else int(cfg["distillation"].get("batch_size", 4))
+    eff_eval_bs = eval_batch_size if eval_batch_size is not None else int(cfg["distillation"].get("eval_batch_size", 64))
+    eff_gen_bs = gen_batch_size if gen_batch_size is not None else int(cfg["distillation"].get("gen_batch_size", 32))
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    if cfg["models"].get("verify_vocab_match", True) and effective_loss != "sft":
-        rep = audit_tokenizers(HFTokenizerWrapper(teacher_id), HFTokenizerWrapper(student_id), teacher_id, student_id)
-        if not rep.passed:
-            raise RuntimeError(f"Teacher/student tokenizer audit failed: {rep.to_dict()}")
+    if min(eff_bs, eff_gen_bs, eff_eval_bs, eff_max_new, refresh_interval_steps, chunk_size) <= 0:
+        raise ValueError("Batch sizes, token limits, refresh interval and chunk size must be positive")
+    if not all(math.isfinite(v) and v > 0 for v in (eff_lr, max_grad_norm, eff_temp)):
+        raise ValueError("Learning rate, max_grad_norm and loss temperature must be finite and positive")
+    if not math.isfinite(weight_decay) or weight_decay < 0 or not 0 <= warmup_ratio < 1 or not 0 <= eff_lambda <= 1:
+        raise ValueError("Invalid weight_decay, warmup_ratio or kl_weight_lambda")
+    if group == "C" and (trajectories_path is not None or protocol["temperature"] == 0):
+        raise ValueError("Group C requires online stochastic sampling")
+    if group != "SFT" and effective_loss == "sft":
+        raise ValueError("Use --group SFT for the SFT objective")
+    if not cfg["models"].get("verify_vocab_match", True):
+        raise ValueError("Training requires teacher/student tokenizer verification, including SFT")
+    rep = audit_tokenizers(HFTokenizerWrapper(teacher_id), HFTokenizerWrapper(student_id), teacher_id, student_id)
+    if not rep.passed:
+        raise RuntimeError(f"Teacher/student tokenizer audit failed: {rep.to_dict()}")
 
     tokenizer = AutoTokenizer.from_pretrained(student_id, revision=REVISIONS.get(student_id))
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
-    active_vocab_size = len(tokenizer.get_vocab())
 
     teacher = None
     if effective_loss != "sft":
         teacher = AutoModelForCausalLM.from_pretrained(
             teacher_id, revision=REVISIONS.get(teacher_id),
-            torch_dtype=dtype,
+            dtype=dtype,
             low_cpu_mem_usage=True,
             attn_implementation=attn_impl,
         ).to(device).eval()
         teacher.config.use_cache = False
+        configure_generation_vocab(teacher, tokenizer)
         for p in teacher.parameters():
             p.requires_grad_(False)
 
     base_student = AutoModelForCausalLM.from_pretrained(
         student_id, revision=REVISIONS.get(student_id),
-        torch_dtype=dtype,
+        dtype=dtype,
         low_cpu_mem_usage=True,
         attn_implementation=attn_impl,
     ).to(device)
@@ -478,14 +547,14 @@ def run_hf_distill(
     )
     student = get_peft_model(base_student, lora_cfg)
     student.train()
+    active_vocab_size = configure_generation_vocab(student, tokenizer)
     eos_ids = extract_eos_token_ids(tokenizer, student)
-    student.generation_config.suppress_tokens = list(range(len(tokenizer), student.config.vocab_size)) or None
+    if active_vocab_size != rep.shared_active_vocab_size:
+        raise ValueError("Loaded tokenizer does not match the audited active vocabulary")
 
     trainable_params = [p for p in student.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=eff_lr)
-    train_rows = [r for r in read_jsonl(train_dataset) if r.get("condition", "q_only") == "q_only"]
-    if not train_rows:
-        raise ValueError(f"No `q_only` rows found in {train_dataset}")
+    optimizer = torch.optim.AdamW(trainable_params, lr=eff_lr, weight_decay=weight_decay)
+
 
     offline_pool: list[dict[str, Any]] = []
     offline_gen_tokens = 0
@@ -499,27 +568,25 @@ def run_hf_distill(
             raise ValueError(f"Empty trajectory file: {trajectories_path}")
         offline_gen_tokens, offline_gen_seconds, offline_meta = _load_offline_gen_cost(trajectories_path, offline_pool)
 
-        if offline_meta:
-            expected = {
-                "group": group,
-                "seed": seed,
-                "dataset_sha256": sha256_file(train_dataset),
-                "trajectory_file_sha256": sha256_file(trajectories_path),
-                "source_model_id": teacher_id if group in {"A", "SFT"} else student_id,
-            }
-            for key, value in expected.items():
-                if offline_meta.get(key) != value:
-                    raise ValueError(f"Wrong trajectory metadata {key}: {trajectories_path}")
-        training_questions = {str(r["question_id"]): r["question"] for r in train_rows}
-        if any(training_questions.get(str(t["question_id"])) != t["question"] for t in offline_pool):
-            raise ValueError("Offline trajectories contain questions outside the training split")
+        expected = {
+            "group": group,
+            "seed": seed,
+            "dataset_sha256": sha256_file(train_dataset),
+            "source_model_id": source_id,
+            "active_vocab_size": active_vocab_size,
+            "generation": protocol,
+        }
+        for key, value in expected.items():
+            if offline_meta.get(key) != value:
+                raise ValueError(f"Wrong trajectory metadata {key}: {trajectories_path}")
+        _validate_offline_rows(offline_pool, offline_meta, train_rows, tokenizer, eos_ids)
 
     sampler = _EpochSampler(len(train_rows) if group == "C" else len(offline_pool), seed=seed)
 
     def _build_prompt(question: str, prefix_text: str | None = "") -> str:
         return format_chat_prompt(
             tokenizer,
-            system_prompt=sys_prompt,
+            system_prompt=protocol["system_prompt"],
             question=question,
             prefix_text=prefix_text,
             prefix_mode=prefix_mode,
@@ -533,7 +600,6 @@ def run_hf_distill(
     gen_tokens = offline_gen_tokens
     teacher_fwd_tokens = 0
     opt_steps = 0
-    empty_steps = 0
     losses: list[float] = []
     audit_log: list[dict[str, Any]] = []
     online_buffer: list[tuple[list[int], list[int]]] = []
@@ -544,7 +610,7 @@ def run_hf_distill(
         if group == "C":
             if not online_buffer:
                 # Periodic refresh of `refresh_interval_steps * eff_bs` trajectories in large batches
-                n_refresh = max(1, refresh_interval_steps) * eff_bs
+                n_refresh = refresh_interval_steps * eff_bs
                 q_idxs = sampler.next_batch(n_refresh)
                 refresh_qs = [train_rows[i] for i in q_idxs]
 
@@ -565,12 +631,13 @@ def run_hf_distill(
                             **enc,
                             max_new_tokens=eff_max_new,
                             do_sample=True,
-                            temperature=samp_temp,
-                            top_p=samp_top_p,
+                            temperature=protocol["temperature"],
+                            top_p=protocol["top_p"],
                             top_k=0,
                             repetition_penalty=rep_pen,
                             pad_token_id=tokenizer.pad_token_id,
                             use_cache=True,
+                            logits_to_keep=1,
                         )
                     for idx, p_ids in enumerate(p_ids_list):
                         raw_resp = gen_ids[idx, prompt_len:].tolist()
@@ -594,6 +661,7 @@ def run_hf_distill(
                         "opt_step": opt_steps,
                         "student_checkpoint_tag": f"lora_student@step_{opt_steps}",
                         "num_trajectories": len(refresh_qs),
+                        "question_ids": [str(r["question_id"]) for r in refresh_qs],
                         "generated_tokens": round_gen_tokens,
                     }
                 )
@@ -607,13 +675,7 @@ def run_hf_distill(
             for r in batch_tr:
                 p_text = _build_prompt(str(r["question"]))
                 p_ids = tokenizer(p_text, add_special_tokens=False)["input_ids"]
-                if "response_token_ids" in r and isinstance(r["response_token_ids"], list):
-                    r_ids = [int(x) for x in r["response_token_ids"]]
-                else:
-                    r_ids = tokenizer(str(r["response_text"]), add_special_tokens=False)["input_ids"]
-                    if not bool(r.get("is_truncated", False)) and tokenizer.eos_token_id is not None:
-                        r_ids = r_ids + [int(tokenizer.eos_token_id)]
-                batch_pairs.append((p_ids, r_ids))
+                batch_pairs.append((p_ids, r["response_token_ids"]))
 
         full_ids, attn_mask, resp_mask = _pack_right_padded_batch(
             batch_pairs, pad_token_id=int(tokenizer.pad_token_id), max_length=1024
@@ -649,14 +711,11 @@ def run_hf_distill(
             kl_weight_lambda=eff_lambda,
             chunk_size=chunk_size,
             active_vocab_size=active_vocab_size,
+            excluded_pad_id=None if tokenizer.pad_token_id in eos_ids else tokenizer.pad_token_id,
         )
 
         if n_sup == 0:
-            empty_steps += 1
-            if empty_steps >= 10:
-                raise RuntimeError("Encountered 10 consecutive batches with 0 supervised response tokens.")
-            continue
-        empty_steps = 0
+            raise RuntimeError("No supervised response tokens")
 
         if not math.isfinite(loss_val):
             raise RuntimeError(f"Non-finite distillation loss detected at step {opt_steps}: {loss_val}")
@@ -664,7 +723,9 @@ def run_hf_distill(
         progress = (sup_tokens + 0.5 * n_sup) / eff_target_tokens
         for param_group in optimizer.param_groups:
             param_group["lr"] = eff_lr * _token_lr_scale(progress, warmup_ratio)
-        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=max_grad_norm, error_if_nonfinite=True)
+        norm = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=max_grad_norm, error_if_nonfinite=True)
+        if opt_steps == 0 and norm.item() == 0:
+            raise RuntimeError("Zero LoRA gradient on first distillation step")
         optimizer.step()
 
         sup_tokens += n_sup
@@ -673,6 +734,8 @@ def run_hf_distill(
         pbar.update(min(n_sup, max(0, eff_target_tokens - (sup_tokens - n_sup))))
     pbar.close()
 
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
     train_elapsed = round(time.perf_counter() - t_train_start, 3)
     train_peak_vram = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 3) if torch.cuda.is_available() else 0.0
     gpu_model = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
@@ -686,7 +749,8 @@ def run_hf_distill(
     # Free teacher (15GB) & optimizer before high-throughput evaluation
     if teacher is not None:
         del teacher
-    del optimizer, t_lm_head, t_hidden
+    optimizer.zero_grad(set_to_none=True)
+    del optimizer, t_lm_head, t_hidden, s_hidden
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -716,6 +780,7 @@ def run_hf_distill(
                 repetition_penalty=rep_pen,
                 pad_token_id=tokenizer.pad_token_id,
                 use_cache=True,
+                logits_to_keep=1,
             )
         for idx, r in enumerate(batch):
             raw_resp = gen[idx, prompt_len:].tolist()
@@ -777,13 +842,17 @@ def run_hf_distill(
         "eval_dataset_sha256": sha256_file(eval_dataset),
         "git_commit_sha": _git_sha(),
         "teacher_model_id": teacher_id,
+        "base_config_sha256": sha256_file(config_path),
         "student_base_model_id": student_id,
         "init_checkpoint_path": student_id,
         "prefix_mode": prefix_mode,
         "active_vocab_size": active_vocab_size,
+        "eval_batch_size": eff_eval_bs,
         "trajectory_protocol": {
             "source": "online_student" if group == "C" else ("teacher_offline" if group in {"A", "SFT"} else "initial_student_offline"),
             "unique_trajectories_per_question": int(offline_meta.get("num_samples_per_question", 1)) if group != "C" else None,
+            "generation": protocol,
+            "generation_batch_size": offline_meta.get("generation_batch_size", eff_gen_bs),
             "refresh_interval_steps": refresh_interval_steps if group == "C" else 0,
             "trajectory_file": trajectories_path.as_posix() if trajectories_path else None,
             "trajectory_file_sha256": sha256_file(trajectories_path) if trajectories_path and trajectories_path.is_file() else None,
@@ -792,6 +861,10 @@ def run_hf_distill(
             "temperature": eff_temp,
             "kl_weight_lambda": eff_lambda,
             "learning_rate": eff_lr,
+            "optimizer": "AdamW",
+            "weight_decay": weight_decay,
+            "batch_size": eff_bs,
+            "max_grad_norm": max_grad_norm,
             "lr_schedule": "cosine_by_supervised_tokens",
             "warmup_ratio": warmup_ratio,
             "max_new_tokens": eff_max_new,
@@ -809,7 +882,10 @@ def run_hf_distill(
         "eval_summary": summary,
         "artifacts": {
             "lora_adapter_dir": adapter_dir.as_posix(),
+            "adapter_model_sha256": sha256_file(adapter_dir / "adapter_model.safetensors"),
+            "adapter_config_sha256": sha256_file(adapter_dir / "adapter_config.json"),
             "predictions_path": pred_path.as_posix(),
+            "predictions_sha256": sha256_file(pred_path),
             "scored_path": (out_dir / "scored.jsonl").as_posix(),
             "summary_path": (out_dir / "summary.json").as_posix(),
             "cost_csv_path": cost_path.as_posix(),
@@ -863,7 +939,9 @@ def main() -> int:
             trajectories_path=args.trajectories,
             export_config_dir=args.export_config_dir,
             seed=args.seed,
-            target_sup_tokens=args.target_sup_tokens or 256,
+            target_sup_tokens=256 if args.target_sup_tokens is None else args.target_sup_tokens,
+            temperature=1.0 if args.temperature is None else args.temperature,
+            kl_weight_lambda=1.0 if args.kl_lambda is None else args.kl_lambda,
             refresh_interval_steps=args.refresh_interval_steps,
         )
     else:

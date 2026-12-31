@@ -22,17 +22,19 @@ from typing import Any
 import numpy as np
 import yaml
 
-from src.common.io_utils import read_jsonl, sha256_file, write_jsonl
+from src.common.io_utils import ensure_new_run, read_jsonl, sha256_file, write_jsonl
 from src.common.prompting import extract_eos_token_ids, format_chat_prompt, trim_generated_ids
 from src.common.revisions import REVISIONS
 from src.common.schemas import PredictionItem
 from src.common.seed import set_seed
+from src.train.generate_trajectories import generation_protocol
 from src.train.losses import (
     LossType,
     chunked_distillation_loss_numpy,
     hidden_chunked_distillation_backward_torch,
 )
-from src.train.run_distill import _pack_right_padded_batch
+from src.train.run_distill import _EpochSampler, _pack_right_padded_batch
+from src.train.verify_vocab import HFTokenizerWrapper, audit_tokenizers, configure_generation_vocab
 
 
 def _current_git_sha() -> str:
@@ -77,6 +79,9 @@ def run_mock_smoke(
     chunk_size: int = 16,
 ) -> dict[str, Any]:
     """Run a deterministic CPU end-to-end smoke test verifying gradients and all handoff outputs."""
+    ensure_new_run(out_dir)
+    if steps <= 0:
+        raise ValueError("steps must be positive")
     t0 = time.perf_counter()
     set_seed(seed)
     rng = np.random.default_rng(seed)
@@ -227,6 +232,7 @@ def run_hf_smoke(
             "Run with `--mock` on local CPU, or install GPU packages on the Linux server."
         ) from err
 
+    ensure_new_run(out_dir)
     set_seed(seed)
     cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     teacher_id = str(cfg["models"]["teacher_id"])
@@ -235,26 +241,33 @@ def run_hf_smoke(
     attn_impl = str(cfg["models"].get("attn_implementation", "sdpa"))
     sys_prompt = str(cfg["prompting"]["system_prompt"])
     prefix_mode = cfg["prompting"].get("prefix_mode", "assistant_prefill")
-    eff_max_new = max_new_tokens or int(cfg["prompting"].get("max_new_tokens_synth", 320))
-    rep_pen = float(cfg["prompting"].get("repetition_penalty", 1.0))
+    eff_max_new = max_new_tokens if max_new_tokens is not None else int(cfg["prompting"].get("max_new_tokens_synth", 320))
+    protocol = generation_protocol(cfg, student_id, eff_max_new)
+    if protocol["temperature"] == 0:
+        raise ValueError("Group C smoke requires online stochastic sampling")
     chunk_size = int(cfg["distillation"].get("chunk_size_tokens", 64))
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    if min(steps, batch_size, eff_max_new) <= 0:
+        raise ValueError("steps, batch_size and max_new_tokens must be positive")
+    rep = audit_tokenizers(HFTokenizerWrapper(teacher_id), HFTokenizerWrapper(student_id), teacher_id, student_id)
+    if not rep.passed:
+        raise RuntimeError(f"Teacher/student tokenizer audit failed: {rep.to_dict()}")
 
     tokenizer = AutoTokenizer.from_pretrained(student_id, revision=REVISIONS.get(student_id))
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
-    active_vocab_size = len(tokenizer.get_vocab())
 
     teacher = AutoModelForCausalLM.from_pretrained(
-        teacher_id, revision=REVISIONS.get(teacher_id), torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
+        teacher_id, revision=REVISIONS.get(teacher_id), dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
     ).to(device).eval()
     teacher.config.use_cache = False
+    configure_generation_vocab(teacher, tokenizer)
     for p in teacher.parameters():
         p.requires_grad_(False)
 
     base_student = AutoModelForCausalLM.from_pretrained(
-        student_id, revision=REVISIONS.get(student_id), torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
+        student_id, revision=REVISIONS.get(student_id), dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
     ).to(device)
     base_student.config.use_cache = False
     base_student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -268,10 +281,11 @@ def run_hf_smoke(
         task_type="CAUSAL_LM",
     )
     student = get_peft_model(base_student, lora_cfg)
+    active_vocab_size = configure_generation_vocab(student, tokenizer)
     eos_ids = extract_eos_token_ids(tokenizer, student)
-    student.generation_config.suppress_tokens = list(range(len(tokenizer), student.config.vocab_size)) or None
     trainable_params = [p for p in student.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=2e-5)
+    weight_decay = float(cfg["distillation"].get("weight_decay", 0.01))
+    optimizer = torch.optim.AdamW(trainable_params, lr=float(cfg["distillation"]["learning_rate"]), weight_decay=weight_decay)
 
     q_rows = [r for r in read_jsonl(dataset_path) if r.get("condition", "q_only") == "q_only"]
     if not q_rows:
@@ -288,8 +302,11 @@ def run_hf_smoke(
     last_preds: list[dict[str, Any]] = []
     run_id = f"s0_hf_C_{loss_type}_s{seed}_{datetime.now().strftime('%Y%m%d')}"
 
+    sampler = _EpochSampler(len(q_rows), seed)
+    max_generated = 0
+    max_packed = 0
     for step in range(steps):
-        batch = [q_rows[(step * batch_size + i) % len(q_rows)] for i in range(batch_size)]
+        batch = [q_rows[i] for i in sampler.next_batch(batch_size)]
         prompts = [
             format_chat_prompt(tokenizer, system_prompt=sys_prompt, question=str(r["question"]), prefix_mode=prefix_mode)
             for r in batch
@@ -306,12 +323,13 @@ def run_hf_smoke(
                 **enc,
                 max_new_tokens=eff_max_new,
                 do_sample=True,
-                temperature=0.7,
-                top_p=0.95,
+                temperature=protocol["temperature"],
+                top_p=protocol["top_p"],
                 top_k=0,
-                repetition_penalty=rep_pen,
+                repetition_penalty=protocol["repetition_penalty"],
                 pad_token_id=tokenizer.pad_token_id,
                 use_cache=True,
+                logits_to_keep=1,
             )
         student.config.use_cache = False
         student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -327,6 +345,7 @@ def run_hf_smoke(
                 max_new_tokens=eff_max_new,
             )
             total_gen += len(trimmed)
+            max_generated = max(max_generated, len(trimmed))
             pairs.append((p_ids, trimmed))
             last_preds.append(
                 PredictionItem(
@@ -342,6 +361,7 @@ def run_hf_smoke(
             )
 
         full_ids, attn_mask, resp_mask = _pack_right_padded_batch(pairs, int(tokenizer.pad_token_id), max_length=1024)
+        max_packed = max(max_packed, full_ids.size(1))
         full_ids, attn_mask, resp_mask = full_ids.to(device), attn_mask.to(device), resp_mask.to(device)
 
         student_base = student.get_base_model()
@@ -363,16 +383,23 @@ def run_hf_smoke(
             kl_weight_lambda=float(cfg["distillation"].get("kl_weight_lambda", 1.0)),
             chunk_size=chunk_size,
             active_vocab_size=active_vocab_size,
+            excluded_pad_id=None if tokenizer.pad_token_id in eos_ids else tokenizer.pad_token_id,
         )
         if not math.isfinite(loss_val):
             raise RuntimeError(f"Non-finite smoke loss at step {step}: {loss_val}")
         if n_sup <= 0:
             raise RuntimeError("Empty smoke batch: no supervised tokens")
-        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0, error_if_nonfinite=True)
+        norm = torch.nn.utils.clip_grad_norm_(
+            trainable_params, max_norm=float(cfg["distillation"]["max_grad_norm"]), error_if_nonfinite=True
+        )
+        if step == 0 and norm.item() == 0:
+            raise RuntimeError("Zero LoRA gradient on first smoke step")
         optimizer.step()
         total_sup += n_sup
         losses.append(loss_val)
 
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
     peak_vram = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 3) if torch.cuda.is_available() else 0.0
     elapsed = round(time.perf_counter() - t0, 3)
 
@@ -403,10 +430,17 @@ def run_hf_smoke(
             {
                 "run_id": run_id,
                 "stage": "stage0_smoke_hf",
+                "prefix_mode": prefix_mode,
+                "seed": seed,
+                "dataset_sha256": sha256_file(dataset_path),
                 "loss_type": loss_type,
                 "steps": steps,
                 "batch_size": batch_size,
                 "max_new_tokens": eff_max_new,
+                "max_observed_response_tokens": max_generated,
+                "max_observed_sequence_length": max_packed,
+                "generation": protocol,
+                "weight_decay": weight_decay,
                 "active_vocab_size": active_vocab_size,
                 "peak_vram_gb": peak_vram,
                 "loss_first": round(losses[0], 6),
@@ -444,7 +478,7 @@ def main() -> int:
             group=args.group,
             loss_type=args.loss_type,  # type: ignore[arg-type]
             seed=args.seed,
-            steps=min(args.steps, 5),
+            steps=args.steps,
         )
     else:
         res = run_hf_smoke(

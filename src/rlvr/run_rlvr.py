@@ -1,8 +1,8 @@
 """Stage-2 Short-Horizon RLVR Runner (Critic-Free Dr. GRPO / REINFORCE++, Primary Owner: 乙).
 
 Hardened per 5-agent pre-GPU audit:
-- Micro-batched forward/backward (`micro_batch_size=4`) + chunked `-F.cross_entropy` token log-probs
-  + precomputed scalar `r_logp` (`0.2 MB`). Measure actual peak on the target GPU.
+- Micro-batched forward/backward with a frozen output head. Project only response tokens in
+  chunks and immediately differentiate each chunk. Measure actual peak on the target GPU.
 - PEFT + gradient checkpointing (`use_reentrant=False`, `enable_input_require_grads()`, `use_cache` toggle).
 - Continues Stage-1 LoRA directly (`is_trainable=True`, `lora_dropout=0.0`) so saved `adapter/` is
   self-contained on top of `Qwen2.5-1.5B-Instruct`! Strict error if non-`U` `--init-adapter` is missing.
@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
+import math
 import subprocess
 import time
 from datetime import datetime
@@ -25,13 +27,14 @@ from typing import Any, Literal
 import numpy as np
 import yaml
 
-from src.common.io_utils import read_jsonl, sha256_file, write_jsonl
+from src.common.io_utils import ensure_new_run, read_jsonl, sha256_file, training_rows, write_jsonl
 from src.common.prompting import extract_eos_token_ids, format_chat_prompt, trim_generated_ids
 from src.common.revisions import REVISIONS
 from src.common.schemas import GroupType, PredictionItem, ScoreRecord
 from src.common.seed import set_seed
 from src.eval.score import score_files, strict_final_answer_reward
 from src.train.run_distill import _EpochSampler, _maybe_export_run_yaml, _pack_right_padded_batch
+from src.train.verify_vocab import configure_generation_vocab
 
 RLVRAlgo = Literal["dr_grpo", "reinforce_pp"]
 
@@ -52,7 +55,7 @@ def compute_advantages(
 ) -> np.ndarray:
     """Compute critic-free sequence-level advantages from grouped rewards [B_prompts, G]."""
     arr = np.asarray(rewards, dtype=np.float64)
-    if arr.ndim != 2:
+    if arr.ndim != 2 or not arr.size or not np.isfinite(arr).all():
         raise ValueError(f"Expected 2D rewards [B_prompts, G], got shape {arr.shape}")
     if algorithm == "dr_grpo":
         return arr - arr.mean(axis=1, keepdims=True)
@@ -66,7 +69,7 @@ def compute_advantages(
 def compute_plasticity_buckets(
     pre_correct: list[bool],
     post_correct: list[bool],
-) -> dict[str, float | int]:
+) -> dict[str, float | int | None]:
     """Compute ceiling-aware plasticity metrics from paired pre-RLVR and post-RLVR outcomes."""
     if len(pre_correct) != len(post_correct):
         raise ValueError("Pre and post outcome lists must have identical lengths.")
@@ -74,13 +77,13 @@ def compute_plasticity_buckets(
     if n == 0:
         return {
             "n": 0,
-            "pre_acc": 0.0,
-            "post_acc": 0.0,
-            "net_gain_pp": 0.0,
+            "pre_acc": None,
+            "post_acc": None,
+            "net_gain_pp": None,
             "n_pre_wrong": 0,
-            "flip_to_right_rate": 0.0,
+            "flip_to_right_rate": None,
             "n_pre_right": 0,
-            "forgetting_rate": 0.0,
+            "forgetting_rate": None,
         }
 
     pre_wrong_idx = [i for i, ok in enumerate(pre_correct) if not ok]
@@ -97,9 +100,9 @@ def compute_plasticity_buckets(
         "post_acc": round(post_acc, 6),
         "net_gain_pp": round((post_acc - pre_acc) * 100.0, 3),
         "n_pre_wrong": len(pre_wrong_idx),
-        "flip_to_right_rate": round(flips / len(pre_wrong_idx), 6) if pre_wrong_idx else 0.0,
+        "flip_to_right_rate": round(flips / len(pre_wrong_idx), 6) if pre_wrong_idx else None,
         "n_pre_right": len(pre_right_idx),
-        "forgetting_rate": round(forgets / len(pre_right_idx), 6) if pre_right_idx else 0.0,
+        "forgetting_rate": round(forgets / len(pre_right_idx), 6) if pre_right_idx else None,
     }
 
 
@@ -110,8 +113,14 @@ def compute_paired_plasticity_report(
     """Strictly align pre and post ScoreRecords by `(question_id, condition)` and compute overall + by_split buckets."""
     pre_map = {(r.question_id, r.condition): r for r in pre_records}
     post_map = {(r.question_id, r.condition): r for r in post_records}
+    if not pre_map or len(pre_map) != len(pre_records) or len(post_map) != len(post_records):
+        raise ValueError("Empty or duplicate (question_id, condition) keys in pre/post outcomes")
     if set(pre_map.keys()) != set(post_map.keys()):
         raise ValueError("Pre-RLVR and Post-RLVR predictions do not share identical (question_id, condition) keys.")
+    for key, pre in pre_map.items():
+        post = post_map[key]
+        if (pre.split, pre.template_id) != (post.split, post.template_id):
+            raise ValueError(f"Pre/post split or template mismatch for {key}")
 
     report: dict[str, Any] = {}
     conditions = sorted({r.condition for r in post_records})
@@ -139,19 +148,135 @@ def compute_paired_plasticity_report(
     return report
 
 
-def _token_logprobs_chunked_torch(logits: Any, targets: Any, chunk_size: int = 64) -> Any:
-    """Compute exact per-token log p(targets | context) via chunked -F.cross_entropy (zero full fp32 softmax)."""
-    import torch
+def _validate_budget(group_size: int, total: int) -> None:
+    if group_size < 2 or total <= 0 or total % group_size:
+        raise ValueError("Rollout budget must contain whole groups of at least two samples")
+
+
+def _load_rlvr_rows(path: Path) -> list[dict[str, Any]]:
+    return training_rows(path, stage="rlvr_train")
+
+
+def _paired_input(
+    pre_predictions: Path,
+    eval_dataset: Path,
+    group: GroupType,
+    seed: int,
+    *,
+    student_id: str | None = None,
+    adapter: Path | None = None,
+    prefix_mode: str | None = None,
+    max_new_tokens: int | None = None,
+    base_config_sha256: str | None = None,
+    baseline_seed: int = 42,
+) -> tuple[list[ScoreRecord], dict[str, Any]]:
+    """Validate the endpoint and paired prediction keys before paying for any rollouts."""
+    rows = read_jsonl(pre_predictions)
+    expected_seed = baseline_seed if group == "U" else seed
+    run_id = rows[0].get("run_id") if rows else None
+    if not run_id or any(
+        (r.get("run_id"), r.get("group"), r.get("seed")) != (run_id, group, expected_seed)
+        for r in rows
+    ):
+        raise ValueError("Wrong or mixed pre-RLVR run_id, group or seed")
+
+    provenance = {
+        "run_id": run_id,
+        "seed": expected_seed,
+        "predictions_sha256": sha256_file(pre_predictions),
+    }
+    if student_id is not None:
+        # A single deterministic U baseline is reused across the three training seeds.
+        meta = yaml.safe_load(pre_predictions.with_name("run.yaml").read_text(encoding="utf-8"))
+        artifacts = meta["artifacts"]
+        if (
+            meta["run_id"] != run_id
+            or meta["seed"] != expected_seed
+            or meta["group"] != group
+            or meta["eval_dataset_sha256"] != sha256_file(eval_dataset)
+            or meta["base_config_sha256"] != base_config_sha256
+            or meta["prefix_mode"] != prefix_mode
+            or artifacts.get("predictions_sha256") != provenance["predictions_sha256"]
+        ):
+            raise ValueError("Pre-RLVR predictions, evaluation data or prompt mismatch with run.yaml")
+        if group == "U":
+            if (
+                meta["stage"] != "eval" or meta["role"] != "student"
+                or meta.get("adapter_dir") is not None or meta["model_id"] != student_id
+                or meta["max_new_tokens"] != max_new_tokens
+            ):
+                raise ValueError("Expected a matching, unadapted U evaluation")
+        else:
+            if (
+                adapter is None or meta["stage"] != "stage1_distill"
+                or meta["student_base_model_id"] != student_id
+                or meta["training"]["max_new_tokens"] != max_new_tokens
+            ):
+                raise ValueError("Expected a matching Stage-1 checkpoint and evaluation")
+            for filename in ("adapter_model.safetensors", "adapter_config.json"):
+                key = Path(filename).stem + "_sha256"
+                provenance[key] = sha256_file(adapter / filename)
+                if provenance[key] != artifacts.get(key):
+                    raise ValueError(f"Stage-1 {filename} mismatch with pre-RLVR predictions")
+    records, _ = score_files(eval_dataset, pre_predictions)
+    return records, provenance
+
+
+def _response_logp(hidden: Any, head: Any, targets: Any, vocab: int, pad: int | None) -> Any:
+    """Project one chunk onto the same token support as generation, keeping EOS even if tied to pad."""
     import torch.nn.functional as F
 
-    vocab_size = logits.size(-1)
-    chunks = []
-    for start in range(0, logits.size(1), max(1, chunk_size)):
-        c_logits = logits[:, start : start + chunk_size, :].float()
-        c_targets = targets[:, start : start + chunk_size]
-        c_logp = -F.cross_entropy(c_logits.reshape(-1, vocab_size), c_targets.reshape(-1), reduction="none")
-        chunks.append(c_logp.view_as(c_targets))
-    return torch.cat(chunks, dim=1)
+    if not 0 < vocab <= head.weight.size(0) or any(p.requires_grad for p in head.parameters()):
+        raise ValueError("RLVR requires a frozen lm_head covering the active vocabulary")
+    bias = head.bias[:vocab] if head.bias is not None else None
+    logits = F.linear(hidden, head.weight[:vocab], bias).float()
+    if pad is not None:
+        logits[:, pad] = -float("inf")
+    return -F.cross_entropy(logits, targets, reduction="none")
+
+
+def _sampled_kl(ref_logp: Any, policy_logp: Any, clamp: float) -> Any:
+    """Compute exp(z)-1-z in fp32, including for tiny log-ratios."""
+    import torch
+
+    if not 0 < clamp <= 10:
+        raise ValueError("kl_log_ratio_clamp must be in (0, 10]")
+    ratio = (ref_logp.float() - policy_logp.float()).clamp(-clamp, clamp)
+    return torch.expm1(ratio) - ratio
+
+
+def _policy_backward(
+    hidden: Any, head: Any, targets: Any, mask: Any, reference: Any, advantages: Any,
+    *, algorithm: RLVRAlgo, total_seqs: int, max_new_tokens: int, kl_beta: float,
+    kl_clamp: float, chunk_size: int, vocab: int, pad: int | None,
+) -> float:
+    """Accumulate only dL/dh, then traverse the checkpointed backbone once per micro-batch."""
+    import torch
+
+    active = hidden[mask]
+    if not active.requires_grad:
+        raise RuntimeError("No policy gradient path through the backbone")
+    labels = targets[mask]
+    adv = advantages[:, None].expand_as(mask)[mask]
+    # Dr. GRPO uses a fixed length denominator. REINFORCE++ averages per response.
+    norm = mask.sum(dim=1, dtype=torch.float32)
+    if algorithm == "dr_grpo":
+        norm.fill_(max_new_tokens)
+    norm = (norm * total_seqs)[:, None].expand_as(mask)[mask]
+    grad = torch.empty_like(active)
+    stats = torch.zeros(2, device=active.device)
+    for start in range(0, len(labels), chunk_size):
+        sl = slice(start, start + chunk_size)
+        leaf = active[sl].detach().requires_grad_(True)
+        logp = _response_logp(leaf, head, labels[sl], vocab, pad)
+        kl = _sampled_kl(reference[sl], logp, kl_clamp)
+        loss = ((kl_beta * kl - adv[sl] * logp) / norm[sl]).sum()
+        grad[sl] = torch.autograd.grad(loss, leaf)[0]
+        stats += torch.stack((loss.detach(), kl.detach().sum()))
+    if not torch.isfinite(stats).all():
+        raise RuntimeError("Non-finite RLVR loss or KL")
+    active.backward(grad)
+    return float(stats[1].item())
 
 
 def _write_cost_csv(path: Path, row: dict[str, Any]) -> None:
@@ -196,10 +321,15 @@ def run_mock_rlvr(
     set_seed(seed)
     rng = np.random.default_rng(seed)
 
-    rlvr_rows = read_jsonl(rlvr_dataset)
+    _validate_budget(group_size, total_rollout_budget)
+    rlvr_rows = _load_rlvr_rows(rlvr_dataset)
     eval_rows = read_jsonl(eval_dataset)
     if not rlvr_rows or not eval_rows:
         raise ValueError("Both rlvr_dataset and eval_dataset must be non-empty.")
+    source = None
+    if pre_predictions is not None:
+        pre_records, source = _paired_input(pre_predictions, eval_dataset, init_group, seed)
+    ensure_new_run(out_dir)
 
     theta_ref = 0.0
     theta = theta_ref
@@ -209,11 +339,13 @@ def run_mock_rlvr(
     gen_tokens = 0
     mean_rewards: list[float] = []
     sampler = _EpochSampler(len(rlvr_rows), seed=seed)
+    prompt_ids = hashlib.sha256()
 
     while rollouts_done < total_rollout_budget:
         rem_prompts = max(1, (total_rollout_budget - rollouts_done) // group_size)
         cur_b = min(prompts_per_step, rem_prompts)
         idxs = sampler.next_batch(cur_b)
+        prompt_ids.update(json.dumps([rlvr_rows[i]["question_id"] for i in idxs]).encode("utf-8"))
         p_correct = 1.0 / (1.0 + np.exp(-theta))
         rewards = np.zeros((cur_b, group_size), dtype=np.float64)
 
@@ -222,7 +354,7 @@ def run_mock_rlvr(
             gold = row["gold_answer"]
             for g_i in range(group_size):
                 is_hit = bool(rng.random() < p_correct)
-                raw = f"Result: \\boxed{{{gold}}}" if is_hit else f"Result: \\boxed{{{int(gold) + 1}}}"
+                raw = f"Result: \\boxed{{{gold}}}" if is_hit else r"Result: \boxed{invalid}"
                 rewards[b_i, g_i] = strict_final_answer_reward(raw, gold, is_truncated=False)
                 gen_tokens += len(raw.split())
 
@@ -269,9 +401,6 @@ def run_mock_rlvr(
 
     plasticity: dict[str, Any] | None = None
     if pre_predictions is not None:
-        if not pre_predictions.is_file():
-            raise FileNotFoundError(f"--pre-predictions file not found: {pre_predictions}")
-        pre_records, _ = score_files(eval_dataset, pre_predictions)
         plasticity = compute_paired_plasticity_report(pre_records, post_records)
         (out_dir / "plasticity.json").write_text(
             json.dumps(plasticity, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -301,6 +430,7 @@ def run_mock_rlvr(
         "run_id": run_id,
         "stage": "stage2_rlvr",
         "init_group": init_group,
+        "pre_rlvr": source,
         "algorithm": algorithm,
         "seed": seed,
         "rlvr_dataset": rlvr_dataset.as_posix(),
@@ -311,6 +441,7 @@ def run_mock_rlvr(
         "rlvr": {
             "group_size_G": group_size,
             "kl_beta": kl_beta,
+            "sampled_question_ids_sha256": prompt_ids.hexdigest(),
             "total_rollouts": rollouts_done,
             "opt_steps": opt_steps,
             "mean_reward_first": round(mean_rewards[0], 4),
@@ -321,6 +452,7 @@ def run_mock_rlvr(
         "plasticity": plasticity,
         "artifacts": {
             "predictions_path": pred_path.as_posix(),
+            "predictions_sha256": sha256_file(pred_path),
             "scored_path": (out_dir / "scored.jsonl").as_posix(),
             "summary_path": (out_dir / "summary.json").as_posix(),
             "plasticity_path": (out_dir / "plasticity.json").as_posix() if plasticity is not None else None,
@@ -347,6 +479,9 @@ def run_mock_rlvr(
 
 def _disable_lora_dropout(model: Any) -> None:
     """Force all LoRA dropout modules to p=0.0 so eval rollouts and train log-probs match at step 0."""
+    # save_pretrained serializes PEFT config, not the in-memory dropout probabilities.
+    for cfg in getattr(model, "peft_config", {}).values():
+        cfg.lora_dropout = 0.0
     for module in model.modules():
         if hasattr(module, "lora_dropout"):
             drop_dict = getattr(module, "lora_dropout", None)
@@ -383,8 +518,75 @@ def run_hf_rlvr(
         raise ValueError("init_group='U' (untrained baseline) must NOT receive --init-adapter.")
     if init_adapter_dir is not None and not init_adapter_dir.is_dir():
         raise FileNotFoundError(f"Stage-1 init adapter directory not found: {init_adapter_dir}")
-    if pre_predictions is not None and not pre_predictions.is_file():
+    if pre_predictions is None:
+        raise ValueError("HF RLVR requires --pre-predictions from a matching baseline or Stage-1 run")
+    if not pre_predictions.is_file():
         raise FileNotFoundError(f"--pre-predictions file not found: {pre_predictions}")
+    ensure_new_run(out_dir)
+
+    rl_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    base_cfg = yaml.safe_load(base_config_path.read_text(encoding="utf-8"))
+
+    eff_algo: RLVRAlgo = algorithm or rl_cfg.get("algorithm", "dr_grpo")
+    student_id = str(base_cfg["models"]["student_id"])
+    attn_impl = str(base_cfg["models"].get("attn_implementation", "sdpa"))
+    sys_prompt = str(base_cfg["prompting"]["system_prompt"])
+    prefix_mode = base_cfg["prompting"].get("prefix_mode", "assistant_prefill")
+
+    group_size = int(rl_cfg["rollout"]["group_size_G"])
+    temp = float(rl_cfg["rollout"]["temperature"])
+    top_p = float(rl_cfg["rollout"]["top_p"])
+    rep_pen = float(rl_cfg["rollout"].get("repetition_penalty", 1.0))
+    max_new_tokens = int(rl_cfg["rollout"]["max_new_tokens"])
+    rollout_gen_bs = int(rl_cfg["rollout"].get("rollout_gen_batch_size", 64))
+    total_rollout_budget = int(
+        rl_cfg["rollout"]["total_rollout_budget"] if total_rollouts_override is None else total_rollouts_override
+    )
+
+    kl_beta = float(rl_cfg["optimization"]["kl_beta"])
+    kl_clamp = float(rl_cfg["optimization"].get("kl_log_ratio_clamp", 10.0))
+    max_grad_norm = float(rl_cfg["optimization"].get("max_grad_norm", 1.0))
+    lr = float(rl_cfg["optimization"]["learning_rate"])
+    batch_prompts = int(rl_cfg["optimization"].get("batch_size_prompts", 16))
+    micro_batch_size = int(rl_cfg["optimization"].get("micro_batch_size", 4))
+    logp_chunk_size = int(rl_cfg["optimization"].get("logp_chunk_size", 64))
+    eff_eval_bs = eval_batch_size if eval_batch_size is not None else int(base_cfg["distillation"].get("eval_batch_size", 64))
+    eff_eval_max_new = eval_max_new_tokens if eval_max_new_tokens is not None else int(base_cfg["prompting"].get("max_new_tokens_synth", 320))
+
+    _validate_budget(group_size, total_rollout_budget)
+    if eff_algo not in ("dr_grpo", "reinforce_pp"):
+        raise ValueError(f"Unknown algorithm: {eff_algo}")
+    if min(batch_prompts, micro_batch_size, logp_chunk_size, rollout_gen_bs,
+           max_new_tokens, eff_eval_bs, eff_eval_max_new) <= 0:
+        raise ValueError("RLVR batch, chunk and generation sizes must be positive")
+    if not all(math.isfinite(x) and x > 0 for x in (lr, temp, max_grad_norm)) or not 0 < top_p <= 1:
+        raise ValueError("Invalid RLVR sampling or optimizer settings")
+    if not 0 < kl_clamp <= 10 or not math.isfinite(kl_beta) or kl_beta < 0:
+        raise ValueError("Invalid RLVR KL settings")
+    if rep_pen != 1 or float(rl_cfg["optimization"].get("lora_dropout", 0)) != 0:
+        raise ValueError("RLVR requires repetition_penalty=1 and lora_dropout=0")
+    if rl_cfg["reward"] != {
+        "verifier": "strict_final_answer_only", "correct_reward": 1.0,
+        "wrong_or_invalid_reward": 0.0, "truncated_reward": 0.0,
+    }:
+        raise ValueError("Unsupported RLVR reward settings")
+    base_config_sha256 = sha256_file(base_config_path)
+    rlvr_rows = _load_rlvr_rows(rlvr_dataset)
+    pre_records, source = _paired_input(
+        pre_predictions, eval_dataset, init_group, seed,
+        student_id=student_id, adapter=init_adapter_dir,
+        prefix_mode=prefix_mode, max_new_tokens=eff_eval_max_new,
+        base_config_sha256=base_config_sha256,
+        baseline_seed=base_cfg["seeds"]["pilot_seed"],
+    )
+    # The frozen RLVR partition is held out by both question and template family.
+    eval_ids = {r.question_id for r in pre_records}
+    eval_templates = {r.template_id for r in pre_records if r.template_id}
+    for row in rlvr_rows:
+        if row.get("split") == "rlvr_train" and (
+            str(row["question_id"]) in eval_ids or row.get("template_id") in eval_templates
+        ):
+            raise ValueError("RLVR and evaluation question or template overlap")
 
     try:
         import torch
@@ -398,36 +600,8 @@ def run_hf_rlvr(
         ) from err
 
     set_seed(seed)
-    rl_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    base_cfg = yaml.safe_load(base_config_path.read_text(encoding="utf-8"))
-
-    eff_algo: RLVRAlgo = algorithm or rl_cfg.get("algorithm", "dr_grpo")
-    student_id = str(base_cfg["models"]["student_id"])
     dtype = torch.bfloat16 if base_cfg["models"].get("dtype", "bfloat16") == "bfloat16" else torch.float16
-    attn_impl = str(base_cfg["models"].get("attn_implementation", "sdpa"))
-    sys_prompt = str(base_cfg["prompting"]["system_prompt"])
-    prefix_mode = base_cfg["prompting"].get("prefix_mode", "assistant_prefill")
     device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    group_size = int(rl_cfg["rollout"]["group_size_G"])
-    temp = float(rl_cfg["rollout"]["temperature"])
-    top_p = float(rl_cfg["rollout"]["top_p"])
-    rep_pen = float(rl_cfg["rollout"].get("repetition_penalty", 1.0))
-    max_new_tokens = int(rl_cfg["rollout"]["max_new_tokens"])
-    rollout_gen_bs = int(rl_cfg["rollout"].get("rollout_gen_batch_size", 64))
-    total_rollout_budget = int(total_rollouts_override or rl_cfg["rollout"]["total_rollout_budget"])
-
-    kl_beta = float(rl_cfg["optimization"]["kl_beta"])
-    kl_clamp = float(rl_cfg["optimization"].get("kl_log_ratio_clamp", 10.0))
-    max_grad_norm = float(rl_cfg["optimization"].get("max_grad_norm", 1.0))
-    lr = float(rl_cfg["optimization"]["learning_rate"])
-    batch_prompts = int(rl_cfg["optimization"].get("batch_size_prompts", 16))
-    micro_batch_size = int(rl_cfg["optimization"].get("micro_batch_size", 4))
-    logp_chunk_size = int(rl_cfg["optimization"].get("logp_chunk_size", 64))
-    eff_eval_bs = eval_batch_size or int(base_cfg["distillation"].get("eval_batch_size", 64))
-    if group_size < 2 or total_rollout_budget <= 0 or total_rollout_budget % group_size:
-        raise ValueError("Rollout budget must contain whole groups of at least two samples")
-    eff_eval_max_new = eval_max_new_tokens or int(base_cfg["prompting"].get("max_new_tokens_synth", 320))
 
     tokenizer = AutoTokenizer.from_pretrained(student_id, revision=REVISIONS.get(student_id))
     tokenizer.padding_side = "left"
@@ -436,7 +610,7 @@ def run_hf_rlvr(
 
     # Frozen reference policy = each route's exact Stage-1 endpoint (3.1 GB bf16)
     ref_base = AutoModelForCausalLM.from_pretrained(
-        student_id, revision=REVISIONS.get(student_id), torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
+        student_id, revision=REVISIONS.get(student_id), dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
     ).to(device)
     if init_adapter_dir is not None:
         ref_model = PeftModel.from_pretrained(ref_base, str(init_adapter_dir)).eval()
@@ -448,7 +622,7 @@ def run_hf_rlvr(
 
     # Trainable policy: continue Stage-1 LoRA directly (self-contained single adapter on base student!)
     pol_base = AutoModelForCausalLM.from_pretrained(
-        student_id, revision=REVISIONS.get(student_id), torch_dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
+        student_id, revision=REVISIONS.get(student_id), dtype=dtype, low_cpu_mem_usage=True, attn_implementation=attn_impl
     ).to(device)
     pol_base.config.use_cache = False
     pol_base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -469,14 +643,18 @@ def run_hf_rlvr(
     _disable_lora_dropout(policy)
     if any(isinstance(m, torch.nn.Dropout) and m.p != 0 for m in policy.modules()):
         raise RuntimeError("Unexpected active dropout in the RLVR policy")
+    vocab = configure_generation_vocab(policy, tokenizer)
+    if configure_generation_vocab(ref_model, tokenizer) != vocab:
+        raise ValueError("RLVR policy and reference support different vocabularies")
     eos_ids = extract_eos_token_ids(tokenizer, policy)
-    policy.generation_config.suppress_tokens = list(range(len(tokenizer), policy.config.vocab_size)) or None
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id not in eos_ids else None
     trainable_params = [p for p in policy.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=lr)
+    if not trainable_params or any(p.requires_grad for p in pol_base.lm_head.parameters()):
+        raise ValueError("Expected trainable LoRA adapters and a frozen lm_head")
+    optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.0)
 
-    rlvr_rows = [r for r in read_jsonl(rlvr_dataset) if r.get("condition", "q_only") == "q_only"]
-    if not rlvr_rows:
-        raise ValueError(f"No `q_only` rows found in {rlvr_dataset}")
+    # U creates fresh LoRA matrices, other groups load them. Reset after initialization.
+    set_seed(seed)
     sampler = _EpochSampler(len(rlvr_rows), seed=seed)
 
     def _build_prompt(question: str, prefix_text: str | None = "") -> str:
@@ -497,6 +675,8 @@ def run_hf_rlvr(
     gen_tokens = 0
     mean_rewards: list[float] = []
     mean_kls: list[float] = []
+    prompt_ids = hashlib.sha256()
+    zero_advantage_steps = 0
 
     pbar = tqdm(total=total_rollout_budget, unit="rollout", desc=f"RLVR {init_group}/{eff_algo}")
 
@@ -505,8 +685,11 @@ def run_hf_rlvr(
         cur_b = min(batch_prompts, rem_prompts)
         idxs = sampler.next_batch(cur_b)
         batch_q = [rlvr_rows[i] for i in idxs]
+        prompt_ids.update(json.dumps([r["question_id"] for r in batch_q]).encode("utf-8"))
         prompts = [_build_prompt(str(r["question"])) for r in batch_q]
         p_ids_each = [tokenizer(p, add_special_tokens=False)["input_ids"] for p in prompts]
+        if any(not ids or len(ids) + max_new_tokens > 1024 for ids in p_ids_each):
+            raise ValueError("RLVR requires nonempty prompts and prompt+rollout length <= 1024")
 
         rep_prompts = [p for p in prompts for _ in range(group_size)]
         rep_p_ids = [pid for pid in p_ids_each for _ in range(group_size)]
@@ -528,6 +711,7 @@ def run_hf_rlvr(
             with torch.no_grad():
                 gen_ids = policy.generate(
                     **enc,
+                    logits_to_keep=1,
                     max_new_tokens=max_new_tokens,
                     do_sample=True,
                     temperature=temp,
@@ -545,6 +729,8 @@ def run_hf_rlvr(
                     pad_token_id=tokenizer.pad_token_id,
                     max_new_tokens=max_new_tokens,
                 )
+                if not trimmed or any(t == pad or not 0 <= t < vocab for t in trimmed):
+                    raise ValueError("Invalid response token in RLVR rollout")
                 gen_tokens += len(trimmed)
                 text = tokenizer.decode(trimmed, skip_special_tokens=True).strip()
                 rewards_flat[global_i] = strict_final_answer_reward(text, rep_golds[global_i], is_truncated=is_trunc)
@@ -555,60 +741,51 @@ def run_hf_rlvr(
         policy.train()
 
         adv_np = compute_advantages(rewards_flat.reshape(cur_b, group_size), algorithm=eff_algo).reshape(-1)
+        zero_advantage_steps += int(not np.any(adv_np))
         full_ids_all, attn_all, resp_all = _pack_right_padded_batch(seq_pairs, int(tokenizer.pad_token_id), max_length=1024)
 
-        # Phase B: Precompute scalar r_logp [total_seqs, L-1] in micro-batches under no_grad (only ~0.2 MB!)
-        r_logp_chunks = []
-        with torch.no_grad():
-            for mb_s in range(0, total_seqs, micro_batch_size):
-                mb_e = min(mb_s + micro_batch_size, total_seqs)
-                mb_ids = full_ids_all[mb_s:mb_e].to(device)
-                mb_attn = attn_all[mb_s:mb_e].to(device)
-                r_logits = ref_model(input_ids=mb_ids, attention_mask=mb_attn, use_cache=False).logits[:, :-1, :]
-                r_lp = _token_logprobs_chunked_torch(r_logits[..., :len(tokenizer)], mb_ids[:, 1:], chunk_size=logp_chunk_size)
-                r_logp_chunks.append(r_lp.cpu())
-                del r_logits, r_lp
-        r_logp_all = torch.cat(r_logp_chunks, dim=0)
-
-        # Phase C: Micro-batched policy forward + chunked log-prob + exact gradient accumulation
+        # One optimizer step for the entire group batch, including uneven last micro-batches.
         optimizer.zero_grad(set_to_none=True)
-        step_loss_val = 0.0
         step_kl_sum = 0.0
-        step_tok_sum = 0.0
-        finite_ok = True
+        step_tok_sum = 0
 
         for mb_s in range(0, total_seqs, micro_batch_size):
             mb_e = min(mb_s + micro_batch_size, total_seqs)
             mb_ids = full_ids_all[mb_s:mb_e].to(device)
             mb_attn = attn_all[mb_s:mb_e].to(device)
-            mb_mask = resp_all[mb_s:mb_e, 1:].float().to(device)
+            mb_mask = resp_all[mb_s:mb_e, 1:].bool().to(device)
             mb_adv = torch.tensor(adv_np[mb_s:mb_e], dtype=torch.float32, device=device)
-            mb_r_logp = r_logp_all[mb_s:mb_e].to(device)
+            targets = mb_ids[:, 1:]
 
-            s_logits = policy(input_ids=mb_ids, attention_mask=mb_attn, use_cache=False).logits[:, :-1, :]
-            s_logp = _token_logprobs_chunked_torch(s_logits[..., :len(tokenizer)], mb_ids[:, 1:], chunk_size=logp_chunk_size)
-            del s_logits
+            # Phase B: PEFT injects LoRA into the underlying Qwen backbone in place.
+            # Retain only a scalar per response token from the frozen reference.
+            with torch.no_grad():
+                rh = ref_base.model(input_ids=mb_ids, attention_mask=mb_attn, use_cache=False)
+                active = rh.last_hidden_state[:, :-1][mb_mask]
+                labels = targets[mb_mask]
+                reference = torch.cat([
+                    _response_logp(h, ref_base.lm_head, y, vocab, pad)
+                    for h, y in zip(active.split(logp_chunk_size), labels.split(logp_chunk_size), strict=True)
+                ])
+                if not torch.isfinite(reference).all():
+                    raise RuntimeError("Non-finite reference log-probability")
+                del rh, active
 
-            log_ratio = (mb_r_logp - s_logp).clamp(-kl_clamp, kl_clamp)
-            kl_tok = torch.exp(log_ratio) - log_ratio - 1.0
-            denom = float(max_new_tokens) if eff_algo == "dr_grpo" else mb_mask.sum(dim=-1).clamp_min(1.0)
-            pg_loss_vec = -((mb_adv.unsqueeze(-1) * s_logp - kl_beta * kl_tok) * mb_mask).sum(dim=-1) / denom
-            mb_loss = pg_loss_vec.sum() / float(total_seqs)
+            # Phase C: differentiate each lm_head chunk before projecting the next.
+            sh = pol_base.model(input_ids=mb_ids, attention_mask=mb_attn, use_cache=False)
+            step_kl_sum += _policy_backward(
+                sh.last_hidden_state[:, :-1], pol_base.lm_head, targets, mb_mask, reference, mb_adv,
+                algorithm=eff_algo, total_seqs=total_seqs, max_new_tokens=max_new_tokens,
+                kl_beta=kl_beta, kl_clamp=kl_clamp, chunk_size=logp_chunk_size, vocab=vocab, pad=pad,
+            )
+            step_tok_sum += len(labels)
+            del sh, reference
 
-            if not torch.isfinite(mb_loss):
-                finite_ok = False
-                break
-            mb_loss.backward()
-            step_loss_val += float(mb_loss.detach().item())
-            step_kl_sum += float((kl_tok.detach() * mb_mask).sum().item())
-            step_tok_sum += float(mb_mask.sum().item())
-
-        if not finite_ok:
-            optimizer.zero_grad(set_to_none=True)
-            raise RuntimeError(f"Non-finite RLVR loss detected at step {opt_steps}")
-
+        if any(p.grad is None for p in trainable_params):
+            raise RuntimeError("Disconnected RLVR adapter gradients")
         torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=max_grad_norm, error_if_nonfinite=True)
         optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
 
         rollouts_done += total_seqs
         opt_steps += 1
@@ -617,6 +794,8 @@ def run_hf_rlvr(
         pbar.update(total_seqs)
     pbar.close()
 
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
     train_elapsed = round(time.perf_counter() - t_train_start, 3)
     train_peak_vram = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 3) if torch.cuda.is_available() else 0.0
     gpu_model = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
@@ -648,6 +827,7 @@ def run_hf_rlvr(
         with torch.no_grad():
             gen = policy.generate(
                 **enc,
+                logits_to_keep=1,
                 max_new_tokens=eff_eval_max_new,
                 do_sample=False,
                 temperature=None,
@@ -683,13 +863,10 @@ def run_hf_rlvr(
         eval_dataset, pred_path, out_dir / "scored.jsonl", out_dir / "summary.json"
     )
 
-    plasticity: dict[str, Any] | None = None
-    if pre_predictions is not None:
-        pre_records, _ = score_files(eval_dataset, pre_predictions)
-        plasticity = compute_paired_plasticity_report(pre_records, post_records)
-        (out_dir / "plasticity.json").write_text(
-            json.dumps(plasticity, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+    plasticity = compute_paired_plasticity_report(pre_records, post_records)
+    (out_dir / "plasticity.json").write_text(
+        json.dumps(plasticity, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
 
     eval_elapsed = round(time.perf_counter() - t_eval_start, 3)
 
@@ -718,6 +895,12 @@ def run_hf_rlvr(
         "stage": "stage2_rlvr",
         "init_group": init_group,
         "init_adapter_dir": init_adapter_dir.as_posix() if init_adapter_dir else None,
+        "pre_rlvr": source,
+        "student_base_model_id": student_id,
+        "active_vocab_size": vocab,
+        "eval_batch_size": eff_eval_bs,
+        "base_config_sha256": base_config_sha256,
+        "rlvr_config_sha256": sha256_file(config_path),
         "algorithm": eff_algo,
         "seed": seed,
         "rlvr_dataset": rlvr_dataset.as_posix(),
@@ -732,12 +915,26 @@ def run_hf_rlvr(
             "kl_log_ratio_clamp": kl_clamp,
             "sampling_temperature": temp,
             "sampling_top_p": top_p,
+            "sampling_top_k": 0,
+            "sampling_policy_match": temp == top_p == 1,
             "logprob_policy": "unwarped_model",
+            "max_new_tokens": max_new_tokens,
+            "eval_max_new_tokens": eff_eval_max_new,
+            "rollout_gen_batch_size": rollout_gen_bs,
+            "batch_size_prompts": batch_prompts,
+            "logp_chunk_size": logp_chunk_size,
             "micro_batch_size": micro_batch_size,
+            "learning_rate": lr,
+            "weight_decay": 0.0,
+            "max_grad_norm": max_grad_norm,
+            "lora_dropout": 0.0,
+            "sampled_question_ids_sha256": prompt_ids.hexdigest(),
             "total_rollouts": rollouts_done,
             "opt_steps": opt_steps,
+            "zero_advantage_steps": zero_advantage_steps,
             "mean_reward_first": round(mean_rewards[0], 4),
             "mean_reward_last": round(mean_rewards[-1], 4),
+            "mean_kl_first": round(mean_kls[0], 6),
             "mean_kl_last": round(mean_kls[-1], 6),
             "train_gpu_seconds": train_elapsed,
             "eval_gpu_seconds": eval_elapsed,
@@ -748,10 +945,13 @@ def run_hf_rlvr(
         "plasticity": plasticity,
         "artifacts": {
             "lora_adapter_dir": adapter_dir.as_posix(),
+            "adapter_model_sha256": sha256_file(adapter_dir / "adapter_model.safetensors"),
+            "adapter_config_sha256": sha256_file(adapter_dir / "adapter_config.json"),
+            "predictions_sha256": sha256_file(pred_path),
             "predictions_path": pred_path.as_posix(),
             "scored_path": (out_dir / "scored.jsonl").as_posix(),
             "summary_path": (out_dir / "summary.json").as_posix(),
-            "plasticity_path": (out_dir / "plasticity.json").as_posix() if plasticity is not None else None,
+            "plasticity_path": (out_dir / "plasticity.json").as_posix(),
             "cost_csv_path": cost_path.as_posix(),
         },
     }
@@ -766,7 +966,7 @@ def run_hf_rlvr(
         "train_peak_vram_gb": train_peak_vram,
         "predictions_path": str(pred_path),
         "scored_path": str(out_dir / "scored.jsonl"),
-        "plasticity_path": str(out_dir / "plasticity.json") if plasticity is not None else None,
+        "plasticity_path": str(out_dir / "plasticity.json"),
     }
 
 
@@ -779,7 +979,7 @@ def main() -> int:
     parser.add_argument("--algorithm", choices=["dr_grpo", "reinforce_pp"], default=None)
     parser.add_argument("--init-group", choices=["U", "SFT", "A", "B", "B_div", "C"], required=True)
     parser.add_argument("--init-adapter", type=Path, default=None)
-    parser.add_argument("--pre-predictions", type=Path, default=None, help="Stage-1 predictions for plasticity buckets.")
+    parser.add_argument("--pre-predictions", type=Path, default=None, help="Required for HF. Matching Stage-1 or unadapted U predictions beside run.yaml.")
     parser.add_argument("--export-config-dir", type=Path, default=None, help="Optionally copy unique <run_id>.yaml here.")
     parser.add_argument("--rlvr-dataset", type=Path, required=True)
     parser.add_argument("--eval-dataset", type=Path, required=True)
@@ -800,7 +1000,7 @@ def main() -> int:
             pre_predictions=args.pre_predictions,
             export_config_dir=args.export_config_dir,
             seed=args.seed,
-            total_rollout_budget=args.total_rollouts or 64,
+            total_rollout_budget=64 if args.total_rollouts is None else args.total_rollouts,
         )
     else:
         res = run_hf_rlvr(

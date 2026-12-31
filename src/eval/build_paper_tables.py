@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import yaml
 
 from src.common.io_utils import read_jsonl
 from src.eval.stats import clustered_paired_bootstrap, holm_bonferroni_adjust
@@ -35,32 +36,90 @@ PREREGISTERED_PAIRS = [
 
 def _load_cost_totals(cost_paths: list[Path], extra_gen_cost_paths: list[Path] | None = None) -> tuple[float, float]:
     """Return average (gpu_hours, sup_tokens) across seeds, including optional offline gen cost."""
-    gpu_hours_list: list[float] = []
-    sup_toks_list: list[float] = []
-    for path in cost_paths:
-        if not path.is_file():
-            continue
-        with path.open("r", encoding="utf-8", newline="") as f:
-            rows = list(csv.DictReader(f))
-        if not rows:
-            continue
-        gpu_hours_list.append(sum(float(r.get("gpu_seconds", 0.0)) for r in rows) / 3600.0)
-        sup_toks_list.append(sum(float(r.get("sup_tokens", 0.0)) for r in rows))
+    def read_costs(paths):
+        hours, tokens = [], []
+        for path in paths:
+            with path.open("r", encoding="utf-8", newline="") as f:
+                rows = list(csv.DictReader(f))
+            if len(rows) != 1:
+                raise ValueError(f"Expected one cost row: {path}")
+            row = rows[0]
+            seconds = float(row["gpu_seconds"])
+            count = int(row.get("sup_tokens") or 0)
+            if not np.isfinite(seconds) or seconds < 0 or count < 0:
+                raise ValueError(f"Invalid cost: {path}")
+            hours.append(seconds / 3600)
+            tokens.append(count)
+        return (float(np.mean(hours)), float(np.mean(tokens))) if paths else (0.0, 0.0)
 
-    extra_hours: list[float] = []
-    for path in (extra_gen_cost_paths or []):
-        if not path.is_file():
-            continue
-        with path.open("r", encoding="utf-8", newline="") as f:
-            rows = list(csv.DictReader(f))
-        if rows:
-            extra_hours.append(sum(float(r.get("gpu_seconds", 0.0)) for r in rows) / 3600.0)
-
-    mean_h = (float(np.mean(gpu_hours_list)) if gpu_hours_list else 0.0) + (
-        float(np.mean(extra_hours)) if extra_hours else 0.0
-    )
-    mean_tok = float(np.mean(sup_toks_list)) if sup_toks_list else 0.0
+    mean_h, mean_tok = read_costs(cost_paths)
+    if extra_gen_cost_paths:
+        if len(extra_gen_cost_paths) != len(cost_paths):
+            raise ValueError("Incomplete generation costs")
+        mean_h += read_costs(extra_gen_cost_paths)[0]
     return mean_h, mean_tok
+
+
+def _validate_manifest(routes: dict[str, Any]) -> list[int]:
+    """Check complete question/stratum identity and seed order, even outside planned pairs."""
+    expected = None
+    seeds = None
+    for route, spec in routes.items():
+        for stage in ("stage1", "stage2"):
+            paths = list(map(Path, spec.get(stage + "_scored", [])))
+            costs = list(map(Path, spec.get(stage + "_cost", [])))
+            if not paths and stage == "stage2" and not costs:
+                continue
+            baseline = stage == "stage1" and route in {"U", "T"}
+            if not paths or (baseline and len(paths) != 1) or len(set(paths)) != len(paths):
+                raise ValueError(f"Invalid scored paths for {route} {stage}")
+            if (not baseline and len(paths) != len(costs)) or len(set(costs)) != len(costs):
+                raise ValueError(f"Missing or duplicate costs for {route} {stage}")
+            plast = list(map(Path, spec.get("stage2_plasticity", [])))
+            if stage == "stage2" and (len(plast) != len(paths) or len(set(plast)) != len(paths)):
+                raise ValueError(f"Missing or duplicate plasticity for {route}")
+            ordered = []
+            for i, path in enumerate(paths):
+                rows = read_jsonl(path)
+                keys = {}
+                for row in rows:
+                    key = (str(row["question_id"]), row["condition"])
+                    if key in keys or not key[0]:
+                        raise ValueError(f"Duplicate or empty key in {path}")
+                    for metric in ("final_correct", "is_truncated", "strict_recovered", "error_propagated", "explicit_corrected"):
+                        if row.get(metric) is None and metric not in {"final_correct", "is_truncated"}:
+                            continue
+                        if not isinstance(row[metric], bool):
+                            raise ValueError(f"Invalid {metric} in {path}")
+                    keys[key] = (row.get("split"), row.get("template_id"),
+                                 row.get("error_propagated") is not None, row.get("strict_recovered") is not None)
+                if not rows or (expected is not None and keys != expected):
+                    raise ValueError(f"Misaligned question_ids, conditions or strata: {path}")
+                expected = keys
+                meta_file = path.with_name("run.yaml")
+                if not meta_file.exists():
+                    if len(paths) > 1:
+                        raise ValueError("Multi-seed tables require adjacent run.yaml metadata")
+                    continue
+                meta = yaml.safe_load(meta_file.read_text(encoding="utf-8"))
+                expected_stage = "eval" if baseline else ("stage1_distill" if stage == "stage1" else "stage2_rlvr")
+                if meta["stage"] != expected_stage or meta.get("init_group", meta.get("group")) != route:
+                    raise ValueError(f"Route mismatch: {path}")
+                ordered.append(int(meta["seed"]))
+                if not baseline:
+                    if costs[i].parent != path.parent or (stage == "stage2" and plast[i].parent != path.parent):
+                        raise ValueError(f"Mismatched artifact directories: {path}")
+                    with costs[i].open(encoding="utf-8", newline="") as f:
+                        cost = next(csv.DictReader(f), {})
+                    if cost.get("run_id") != meta["run_id"] or cost.get("seed") != str(meta["seed"]):
+                        raise ValueError(f"Mismatched cost metadata: {path}")
+                    if spec.get("stage1_gen_cost") and "offline_gen_gpu_seconds" in meta.get("training", {}):
+                        raise ValueError("Generation cost already included in route cost")
+            if not baseline:
+                if len(set(ordered)) != len(ordered) or (seeds is not None and ordered != seeds):
+                    raise ValueError(f"Unpaired or duplicate seeds for {route}")
+                seeds = ordered
+    return seeds or []
 
 
 def _rate_non_null(rows: list[dict[str, Any]], key: str) -> float | None:
@@ -83,6 +142,7 @@ def _extract_seed_metrics(scored_path: Path, split_filter: str | None = None) ->
     g_rows = sorted(by_cond.get("good_prefix", []), key=lambda x: str(x["question_id"]))
     b_rows = sorted(by_cond.get("bad_prefix", []), key=lambda x: str(x["question_id"]))
 
+    b_sr_rows = [r for r in b_rows if r.get("strict_recovered") is not None]
     b_ep_rows = [r for r in b_rows if r.get("error_propagated") is not None]
 
     return {
@@ -97,7 +157,8 @@ def _extract_seed_metrics(scored_path: Path, split_filter: str | None = None) ->
         "q_outcomes": [bool(r.get("final_correct")) for r in q_rows],
         "bad_ids": [str(r["question_id"]) for r in b_rows],
         "bad_final_outcomes": [bool(r.get("final_correct")) for r in b_rows],
-        "bad_strict_outcomes": [bool(r.get("strict_recovered")) for r in b_rows],
+        "bad_sr_ids": [str(r["question_id"]) for r in b_sr_rows],
+        "bad_strict_outcomes": [r["strict_recovered"] for r in b_sr_rows],
         "bad_ep_ids": [str(r["question_id"]) for r in b_ep_rows],
         "bad_ep_outcomes": [bool(r.get("error_propagated")) for r in b_ep_rows],
     }
@@ -153,6 +214,7 @@ def build_tables_from_manifest(
     """Aggregate all routes in `manifest` and emit Markdown, IEEE LaTeX, split tables, and plot_data.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
     routes_cfg: dict[str, Any] = manifest.get("routes", {})
+    training_seeds = _validate_manifest(routes_cfg)
     route_order = [r for r in ["U", "SFT", "A", "B", "B_div", "C", "T"] if r in routes_cfg]
     for r in routes_cfg:
         if r not in route_order:
@@ -170,7 +232,9 @@ def build_tables_from_manifest(
 
     stage2_tests = []
     summary_rows: list[dict[str, Any]] = []
-    outcomes_by_route: dict[str, dict[str, Any]] = {}
+    outcomes_by_route = {}
+    split_outcomes = {sp: {} for sp in sorted_splits}
+    split_stage2 = {sp: {} for sp in sorted_splits}
     split_tables: dict[str, list[dict[str, Any]]] = {sp: [] for sp in sorted_splits}
 
     for route in route_order:
@@ -182,16 +246,7 @@ def build_tables_from_manifest(
 
         gpu_h, sup_toks = _load_cost_totals(cost_paths, gen_cost_paths)
 
-        outcomes_by_route[route] = {
-            "q_ids": [d["q_ids"] for d in seed_data if d["q_ids"]],
-            "q_outcomes": [d["q_outcomes"] for d in seed_data if d["q_outcomes"]],
-            "bad_ids": [d["bad_ids"] for d in seed_data if d["bad_ids"]],
-            "bad_final_outcomes": [d["bad_final_outcomes"] for d in seed_data if d["bad_final_outcomes"]],
-            "bad_strict_outcomes": [d["bad_strict_outcomes"] for d in seed_data if d["bad_strict_outcomes"]],
-            "bad_ep_ids": [d["bad_ep_ids"] for d in seed_data if d["bad_ep_ids"]],
-            "bad_ep_outcomes": [d["bad_ep_outcomes"] for d in seed_data if d["bad_ep_outcomes"]],
-        }
-
+        outcomes_by_route[route] = seed_data
         q_pair = _mean_sd_nullable([d["q_final_acc"] for d in seed_data])
         row_entry: dict[str, Any] = {
             "route": route,
@@ -209,6 +264,7 @@ def build_tables_from_manifest(
 
         for sp in sorted_splits:
             sp_data = [_extract_seed_metrics(p, split_filter=sp) for p in scored_paths]
+            split_outcomes[sp][route] = sp_data
             split_tables[sp].append(
                 {
                     "route": route,
@@ -225,6 +281,8 @@ def build_tables_from_manifest(
         s2_plast = [Path(p) for p in rcfg.get("stage2_plasticity", [])]
         if s2_scored:
             s2_data = [_extract_seed_metrics(p) for p in s2_scored]
+            for sp in sorted_splits:
+                split_stage2[sp][route] = [_extract_seed_metrics(p, sp) for p in s2_scored]
             s2_q = _mean_sd_nullable([d["q_final_acc"] for d in s2_data])
             s2_sr = _mean_sd_nullable([d["bad_strict_rec"] for d in s2_data])
             s2_h, _ = _load_cost_totals(s2_cost)
@@ -239,16 +297,18 @@ def build_tables_from_manifest(
             comparison = clustered_paired_bootstrap(
                 *aligned, label_a=route, label_b=f"{route}+RLVR", n_resamples=n_resamples, seed=seed
             ).to_dict()
+            comparison["seeds"] = training_seeds
             stage2_tests.append(comparison)
             for pp in s2_plast:
-                if pp.is_file():
-                    pl = json.loads(pp.read_text(encoding="utf-8"))
-                    if pl.get("bad_prefix", {}).get("n_pre_right", 0):
-                        bad_forgets.append(100.0 * pl["bad_prefix"]["forgetting_rate"])
-                    cond_key = "q_only"
-                    if cond_key and isinstance(pl[cond_key], dict):
-                        flips.append(100.0 * float(pl[cond_key].get("flip_to_right_rate", 0.0)))
-                        forgets.append(100.0 * float(pl[cond_key].get("forgetting_rate", 0.0)))
+                pl = json.loads(pp.read_text(encoding="utf-8"))
+                for cond, metric, dest in (
+                    ("bad_prefix", "forgetting_rate", bad_forgets),
+                    ("q_only", "flip_to_right_rate", flips),
+                    ("q_only", "forgetting_rate", forgets),
+                ):
+                    value = pl.get(cond, {}).get(metric)
+                    if value is not None:
+                        dest.append(100.0 * float(value))
             row_entry["stage2"] = {
                 "q_final_acc": s2_q,
                 "bad_strict_rec": s2_sr,
@@ -266,33 +326,48 @@ def build_tables_from_manifest(
         summary_rows.append(row_entry)
 
     # Pre-registered paired statistical tests with Holm-Bonferroni adjustment
-    paired_results: list[dict[str, Any]] = []
     metric_specs = [
         ("q_ids", "q_outcomes", "q_only Final-Acc"),
         ("bad_ids", "bad_final_outcomes", "bad_prefix Final-Acc"),
         ("bad_ep_ids", "bad_ep_outcomes", "bad_prefix Error-Prop"),
-        ("bad_ids", "bad_strict_outcomes", "bad_prefix Strict-Rec"),
+        ("bad_sr_ids", "bad_strict_outcomes", "bad_prefix Strict-Rec"),
     ]
-    for base_r, cand_r in PREREGISTERED_PAIRS:
-        if base_r not in outcomes_by_route or cand_r not in outcomes_by_route:
-            continue
-        for id_k, out_k, label in metric_specs:
+    def compare(a, b, base_r, cand_r, metrics):
+        for id_k, out_k, label in metrics:
             aligned = _align_seed_matrices(
-                outcomes_by_route[base_r][id_k],
-                outcomes_by_route[base_r][out_k],
-                outcomes_by_route[cand_r][id_k],
-                outcomes_by_route[cand_r][out_k],
+                [d[id_k] for d in a], [d[out_k] for d in a],
+                [d[id_k] for d in b], [d[out_k] for d in b],
                 pair_label=f"{cand_r}-{base_r} ({label})",
             )
             if aligned is None:
                 continue
-            mat_a, mat_b = aligned
             res = clustered_paired_bootstrap(
-                mat_a, mat_b, label_a=base_r, label_b=cand_r, n_resamples=n_resamples, seed=seed
+                *aligned, label_a=base_r, label_b=cand_r, n_resamples=n_resamples, seed=seed
             )
-            entry = res.to_dict()
-            entry["metric"] = label
-            paired_results.append(entry)
+            yield dict(res.to_dict(), seeds=training_seeds, metric=label)
+
+    def stage1_pairs(by_route):
+        for base_r, cand_r in PREREGISTERED_PAIRS:
+            if base_r in by_route and cand_r in by_route:
+                yield from compare(by_route[base_r], by_route[cand_r], base_r, cand_r, metric_specs)
+
+    paired_results = list(stage1_pairs(outcomes_by_route))
+    if len(sorted_splits) > 1:
+        # These exploratory tests form one separate family, across both stages and all strata.
+        strata = []
+        for sp in sorted_splits:
+            by_route = split_outcomes[sp]
+            strata.extend(dict(rec, split=sp, stage=1) for rec in stage1_pairs(by_route))
+            for route, post in split_stage2[sp].items():
+                pairs = compare(by_route[route], post, route, f"{route}+RLVR", metric_specs[:1])
+                strata.extend(dict(rec, split=sp, stage=2) for rec in pairs)
+        adjusted = holm_bonferroni_adjust([r["bootstrap_p_value"] for r in strata])
+        for rec, adj in zip(strata, adjusted, strict=True):
+            rec["holm_adjusted_p"] = adj
+            rec.pop("verdict")
+        (out_dir / "exploratory_by_split.json").write_text(
+            json.dumps(strata, indent=2) + "\n", encoding="utf-8"
+        )
 
     if paired_results:
         adj_ps = holm_bonferroni_adjust([float(r["bootstrap_p_value"]) for r in paired_results])
@@ -362,18 +437,21 @@ def build_tables_from_manifest(
 
     # Render Paired Stats table
     md_ps = [
-        "# Pre-Registered Paired Comparisons (Clustered Paired Bootstrap, 95% CI + Holm-Bonferroni)",
+        "# Pre-Registered Paired Comparisons (Crossed seed/question bootstrap, 95% CI + Holm-Bonferroni)",
         "",
-        "| Comparison | Metric | Δ (pp) | Per-Seed Δ | 95% CI (pp) | Raw p | Holm p | Verdict |",
-        "| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :--- |",
+        f"Seed order {training_seeds or 'single run'}. McNemar p-values are descriptive, one exact test per seed.",
+        "",
+        "| Comparison | Metric | Δ (pp) | Per-Seed Δ | 95% CI (pp) | Raw p | Holm p | Verdict | McNemar p |",
+        "| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :--- | :--- |",
     ]
     for pr in paired_results:
         p_raw_s = "<0.0001" if pr["bootstrap_p_value"] < 0.0001 else f"{pr['bootstrap_p_value']:.4f}"
         p_adj_s = "<0.0001" if pr.get("holm_adjusted_p", 1.0) < 0.0001 else f"{pr.get('holm_adjusted_p', 1.0):.4f}"
         sd_str = ", ".join(f"{d:+.1f}" for d in pr["seed_deltas_pp"])
+        exact_ps = ", ".join(f"{p:.4g}" for p in pr["mcnemar_p_values_by_seed"])
         md_ps.append(
             f"| {pr['label_b']} − {pr['label_a']} | {pr['metric']} | {pr['delta_pp']:+.2f} | [{sd_str}] | "
-            f"[{pr['ci95_low_pp']:+.2f}, {pr['ci95_high_pp']:+.2f}] | {p_raw_s} | {p_adj_s} | **{pr['verdict']}** |"
+            f"[{pr['ci95_low_pp']:+.2f}, {pr['ci95_high_pp']:+.2f}] | {p_raw_s} | {p_adj_s} | **{pr['verdict']}** | {exact_ps} |"
         )
     (out_dir / "table2_paired_stats.md").write_text("\n".join(md_ps) + "\n", encoding="utf-8")
     (out_dir / "table2_paired_stats.json").write_text(json.dumps(paired_results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

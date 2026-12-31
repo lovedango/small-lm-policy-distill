@@ -16,6 +16,7 @@ import ast
 import operator
 import random
 import re
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -25,9 +26,12 @@ from src.common.seed import set_seed
 from src.eval.score import normalize_number
 
 _NUM_PAT = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
-_GSM8K_CALC_RE = re.compile(rf"<<([^<>]+)=({_NUM_PAT})>>")
-_PLAIN_EQ_RE = re.compile(rf"({_NUM_PAT}\s*[+\-*/]\s*{_NUM_PAT})\s*=\s*({_NUM_PAT})(?![0-9,.])")
-_GSM8K_FINAL_RE = re.compile(rf"####\s*\$?\s*({_NUM_PAT})")
+_GSM8K_CALC_RE = re.compile(rf"<<([^<>]+)=\s*({_NUM_PAT})\s*>>")
+_PLAIN_EQ_RE = re.compile(
+    rf"(?<![\d.,])({_NUM_PAT}\s*[+\-*/]\s*{_NUM_PAT})\s*=\s*({_NUM_PAT})(?!\d|[,.]\d)"
+)
+_GSM8K_FINAL_RE = re.compile(rf"####\s*((?:\\?\$|[£€¥￥])?\s*{_NUM_PAT})\.?\s*\Z")
+_GROUPED_INTEGER_RE = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?![\d,])")
 
 _SAFE_OPS: dict[type[ast.AST], Any] = {
     ast.Add: operator.add,
@@ -39,29 +43,28 @@ _SAFE_OPS: dict[type[ast.AST], Any] = {
 }
 
 
-def _safe_eval_arith(expr: str) -> float | None:
-    """Safely evaluate a plain arithmetic expression string via AST (no eval())."""
-    cleaned = expr.replace(",", "").strip()
+def _safe_eval_arith(expr: str) -> Fraction | None:
+    """Validate grouped numbers and evaluate exact arithmetic over whitelisted AST nodes."""
+    cleaned = _GROUPED_INTEGER_RE.sub(lambda m: m.group().replace(",", ""), expr).strip()
+    if len(cleaned) > 512 or not re.fullmatch(r"[\d\s()+\-*/.]+", cleaned):
+        return None
     try:
         node = ast.parse(cleaned, mode="eval").body
     except SyntaxError:
         return None
 
-    def _eval(n: ast.AST) -> float:
+    def _eval(n: ast.AST) -> Fraction:
         if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
-            return float(n.value)
+            return Fraction(ast.get_source_segment(cleaned, n) or "")
         if isinstance(n, ast.UnaryOp) and type(n.op) in _SAFE_OPS:
-            return float(_SAFE_OPS[type(n.op)](_eval(n.operand)))
+            return _SAFE_OPS[type(n.op)](_eval(n.operand))
         if isinstance(n, ast.BinOp) and type(n.op) in _SAFE_OPS:
-            right = _eval(n.right)
-            if isinstance(n.op, ast.Div) and abs(right) < 1e-12:
-                raise ZeroDivisionError
-            return float(_SAFE_OPS[type(n.op)](_eval(n.left), right))
+            return _SAFE_OPS[type(n.op)](_eval(n.left), _eval(n.right))
         raise ValueError("Unsupported AST node")
 
     try:
-        return _eval(node)
-    except Exception:
+        return _eval(node) if isinstance(node, ast.BinOp) else None
+    except (ValueError, ZeroDivisionError):
         return None
 
 
@@ -78,28 +81,21 @@ def extract_first_step_equation(solution_text: str) -> tuple[str, int] | None:
     if not solution_text:
         return None
 
-    candidates: list[tuple[str, str]] = []
-    for m in _GSM8K_CALC_RE.finditer(solution_text):
-        candidates.append((m.group(1).strip(), m.group(2).strip()))
-
-    if not candidates:
-        stripped = re.sub(r"<<[^<>]*>>", " ", solution_text)
-        for m2 in _PLAIN_EQ_RE.finditer(stripped):
-            candidates.append((m2.group(1).strip(), m2.group(2).strip()))
-
-    for expr, val_str in candidates:
-        norm = normalize_number(val_str)
-        if norm is None or "." in norm:
-            continue
-        try:
-            gold_int = int(norm)
-        except ValueError:
-            continue
-        eval_val = _safe_eval_arith(expr)
-        if eval_val is None or abs(eval_val - gold_int) > 1e-6:
-            continue
-        return expr, gold_int
-    return None
+    # A later valid marker is not step one if the first marker is malformed,
+    # fractional or inconsistent. Exclude such items only from the prefix subset.
+    first = solution_text.find("<<")
+    match = (_GSM8K_CALC_RE.match(solution_text, first) if first != -1
+             else _PLAIN_EQ_RE.search(solution_text))
+    if not match:
+        return None
+    expr, val_str = match.group(1).strip(), match.group(2).strip()
+    norm = normalize_number(val_str)
+    if norm is None or "." in norm:
+        return None
+    gold_int = int(norm)
+    if _safe_eval_arith(expr) != gold_int:
+        return None
+    return expr, gold_int
 
 
 def perturb_intermediate_value(gold_val: int, rng: random.Random) -> int:
@@ -118,6 +114,8 @@ def build_gsm8k_items(
     n_bad_prefix: int = 256,
 ) -> tuple[list[DatasetItem], list[DatasetItem]]:
     """Convert raw GSM8K rows into `(q_only_test_items, paired_3cond_prefix_subset)`."""
+    if n_bad_prefix < 0:
+        raise ValueError("n_bad_prefix cannot be negative")
     set_seed(seed)
     rng = random.Random(seed)
 
@@ -126,11 +124,11 @@ def build_gsm8k_items(
 
     for idx, row in enumerate(raw_rows, start=1):
         qid = f"gsm8k_{idx:04d}"
-        question = str(row["question"]).strip()
-        answer_text = str(row["answer"]).strip()
+        question = str(row["question"] or "").strip()
+        answer_text = str(row["answer"] or "").strip()
         gold_ans = extract_gsm8k_gold_answer(answer_text)
-        if gold_ans is None:
-            continue
+        if not question or gold_ans is None:
+            raise ValueError(f"Invalid GSM8K question or final answer at {qid}")
 
         q_only_items.append(
             DatasetItem(
@@ -206,12 +204,12 @@ def build_svamp_items(raw_rows: list[dict[str, Any]]) -> list[DatasetItem]:
     items: list[DatasetItem] = []
     for idx, row in enumerate(raw_rows, start=1):
         qid = f"svamp_{idx:04d}"
-        body = str(row.get("Body", "")).strip()
-        q_part = str(row.get("Question", "")).strip()
-        full_q = f"{body} {q_part}".strip() if body else str(row.get("question_concat", q_part)).strip()
+        body = str(row.get("Body") or "").strip()
+        q_part = str(row.get("Question") or "").strip()
+        full_q = f"{body} {q_part}" if body and q_part else str(row.get("question_concat") or q_part).strip()
         gold_ans = normalize_number(row.get("Answer"))
         if not full_q or gold_ans is None:
-            continue
+            raise ValueError(f"Invalid SVAMP question or answer at {qid}")
         items.append(
             DatasetItem(
                 question_id=qid,
@@ -266,10 +264,16 @@ def _load_hf_dataset(benchmark: str, svamp_split: str = "train+test") -> list[di
         ) from err
 
     if benchmark == "gsm8k":
-        ds = load_dataset("openai/gsm8k", "main", split="test")
+        ds = load_dataset(
+            "openai/gsm8k", "main", split="test",
+            revision="740312add88f781978c0658806c59bc2815b9866",
+        )
         return [dict(row) for row in ds]
     if benchmark == "svamp":
-        ds = load_dataset("ChilleD/SVAMP", split=svamp_split)
+        ds = load_dataset(
+            "ChilleD/SVAMP", split=svamp_split,
+            revision="5e0bf1e5e7c0e9c4bc39180d224f41f3f801b7ef",
+        )
         return [dict(row) for row in ds]
     raise ValueError(f"Unsupported benchmark: {benchmark}")
 
@@ -289,6 +293,10 @@ def main() -> int:
 
     if args.mock:
         gsm8k_raw, svamp_raw = _mock_raw_rows()
+        if args.benchmark == "svamp":
+            gsm8k_raw = []
+        if args.benchmark == "gsm8k":
+            svamp_raw = []
     else:
         gsm8k_raw = _load_hf_dataset("gsm8k") if args.benchmark in {"gsm8k", "all"} else []
         svamp_raw = _load_hf_dataset("svamp", svamp_split=args.svamp_split) if args.benchmark in {"svamp", "all"} else []

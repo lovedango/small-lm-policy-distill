@@ -20,6 +20,8 @@ def format_chat_prompt(
     prefix_mode: PrefixMode = "assistant_prefill",
 ) -> str:
     """Format a chat prompt cleanly supporting both `assistant_prefill` and `user_draft`."""
+    if prefix_mode not in ("assistant_prefill", "user_draft"):
+        raise ValueError(f"Unknown prefix_mode: {prefix_mode}")
     clean_prefix = (prefix_text or "").strip()
 
     if clean_prefix and prefix_mode == "user_draft":

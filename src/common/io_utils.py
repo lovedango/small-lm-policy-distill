@@ -8,6 +8,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
+def ensure_new_run(out_dir: Path) -> None:
+    """Refuse to reuse a run directory, including partially written results."""
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise FileExistsError(f"Output directory must be empty: {out_dir}")
+
+
 def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
     """Read a UTF-8 JSONL file into a list of dictionaries."""
     file_path = Path(path)
@@ -24,9 +30,33 @@ def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
     return records
 
 
+def training_rows(path: Path, *, stage: str) -> list[dict[str, Any]]:
+    """Reject duplicate IDs and known held-out or other-stage splits before sampling."""
+    rows = [r for r in read_jsonl(path) if r.get("condition", "q_only") == "q_only"]
+    ids = {str(r["question_id"]).strip() for r in rows if r.get("question_id") is not None}
+    if not rows or "" in ids or len(ids) != len(rows):
+        raise ValueError(f"Expected nonempty, unique q_only question IDs in {path}")
+    held_out = {
+        "test",
+        "test_id",
+        "test_ood",
+        "valid",
+        "pilot",
+        "gsm8k_test",
+        "gsm8k_prefix",
+        "svamp_test",
+    }
+    held_out.add("rlvr_train" if stage == "train" else "train")
+    if any(r.get("split") in held_out for r in rows):
+        raise ValueError(f"Evaluation splits or other-stage data cannot be used for {stage}")
+    return rows
+
+
 def write_jsonl(path: str | Path, records: Iterable[dict[str, Any]]) -> Path:
     """Write an iterable of dictionaries to a UTF-8 JSONL file."""
     file_path = Path(path)
+    if (file_path.parent / "manifest.json").exists() and file_path.exists():
+        raise FileExistsError(f"Cannot overwrite a frozen file: {file_path}")
     file_path.parent.mkdir(parents=True, exist_ok=True)
     with file_path.open("w", encoding="utf-8", newline="\n") as f:
         for row in records:

@@ -6,9 +6,10 @@ from pathlib import Path
 import pytest
 import yaml
 
+from src.common.io_utils import read_jsonl
 from src.eval.run_eval import run_hf_eval
 from src.rlvr.run_rlvr import _disable_lora_dropout, run_hf_rlvr
-from src.train.generate_trajectories import generate_hf_trajectories
+from src.train.generate_trajectories import filter_trajectories_cpu, generate_hf_trajectories
 from src.train.run_distill import run_hf_distill
 from src.train.smoke_distill import run_hf_smoke
 
@@ -43,7 +44,7 @@ def _roundtrip(d, torch, tokenizer_cls, models, pre_tokenizers, fast, config, ca
     layer.lora_dropout = torch.nn.ModuleDict({"default": torch.nn.Dropout(0.05)})
     _disable_lora_dropout(layer)
     assert layer.lora_dropout["default"].p == 0.0
-    words = ["<unk>", "<pad>", "<eos>", "What", "is", "2", "+", "4", "?"]
+    words = ["<unk>", "<pad>", "<eos>", "What", "is", "2", "+", "4", "?", r"\boxed{4}"]
     backend = tokenizer_cls(
         models.WordLevel(dict(zip(words, range(len(words)), strict=True)), unk_token="<unk>")
     )
@@ -51,7 +52,7 @@ def _roundtrip(d, torch, tokenizer_cls, models, pre_tokenizers, fast, config, ca
     tok = fast(tokenizer_object=backend, unk_token="<unk>", pad_token="<pad>", eos_token="<eos>")
     tok.chat_template = "{{ messages[1]['content'] }} "
     base = yaml.safe_load(Path("configs/base.yaml").read_text(encoding="utf-8"))
-    for role, size in [("teacher", 12), ("student", 10)]:
+    for role, size in [("teacher", 13), ("student", 11)]:
         path = d / role
         tok.save_pretrained(path)
         model = causal_lm(
@@ -68,6 +69,9 @@ def _roundtrip(d, torch, tokenizer_cls, models, pre_tokenizers, fast, config, ca
                 tie_word_embeddings=True,
             )
         )
+        if role == "teacher":
+            # Force a deterministic tiny teacher completion for SFT rejection sampling.
+            model.generation_config.sequence_bias = [[[8, 9], 100.0], [[9, 2], 100.0]]
         model.save_pretrained(path)
         base["models"][role + "_id"] = str(path)
     base["prompting"]["max_new_tokens_synth"] = 4
@@ -95,10 +99,23 @@ def _roundtrip(d, torch, tokenizer_cls, models, pre_tokenizers, fast, config, ca
         + "\n",
         encoding="utf-8",
     )
-    run_hf_smoke(base_path, data, d / "smoke", steps=1, batch_size=2)
+    result = run_hf_smoke(base_path, data, d / "smoke", steps=10, batch_size=4)
+    assert result["steps"] == 10 and result["sup_tokens"] > 0
     traj = d / "A.jsonl"
     generate_hf_trajectories(base_path, data, traj, group="A", num_samples=2, seed=42)
-    for group, loss in [("A", "forward_kl"), ("C", "reverse_kl")]:
+    assert read_jsonl(traj)[0]["response_token_ids"] == [9, 2]
+    filter_trajectories_cpu(traj, d / "SFT.jsonl")
+    for group, n in [("B", 1), ("B_div", 4)]:
+        generate_hf_trajectories(
+            base_path, data, d / f"{group}.jsonl", group=group, num_samples=n, seed=42
+        )
+    for group, loss in [
+        ("SFT", "sft"),
+        ("A", "forward_kl"),
+        ("B", "forward_kl"),
+        ("B_div", "jsd"),
+        ("C", "reverse_kl"),
+    ]:
         out = d / group
         run_hf_distill(
             config_path=base_path,
@@ -107,15 +124,22 @@ def _roundtrip(d, torch, tokenizer_cls, models, pre_tokenizers, fast, config, ca
             train_dataset=data,
             eval_dataset=data,
             out_dir=out,
-            trajectories_path=traj if group == "A" else None,
+            trajectories_path=d / f"{group}.jsonl" if group != "C" else None,
             export_config_dir=None,
             seed=42,
-            target_sup_tokens=5,
+            target_sup_tokens=17 if group == "C" else 5,
             batch_size=2,
-            refresh_interval_steps=1,
+            refresh_interval_steps=2,
         )
         record = yaml.safe_load((out / "run.yaml").read_text(encoding="utf-8"))
-        assert record["training"]["actual_supervised_tokens"] == 5
+        assert record["training"]["actual_supervised_tokens"] == (17 if group == "C" else 5)
+        if group == "C":
+            audits = read_jsonl(out / "trajectory_audit.jsonl")
+            assert len(audits) >= 2
+            assert [a["opt_step"] for a in audits] == list(
+                range(0, record["training"]["optimizer_steps"], 2)
+            )
+            assert all(a["num_trajectories"] == 4 for a in audits)
     run_hf_eval(
         config_path=base_path,
         dataset_path=data,
@@ -124,21 +148,53 @@ def _roundtrip(d, torch, tokenizer_cls, models, pre_tokenizers, fast, config, ca
         group="C",
         adapter_dir=d / "C/adapter",
     )
-    run_hf_rlvr(
-        config_path=rl_path,
-        base_config_path=base_path,
-        algorithm="dr_grpo",
-        init_group="C",
-        init_adapter_dir=d / "C/adapter",
-        pre_predictions=d / "C/predictions.jsonl",
-        export_config_dir=None,
-        rlvr_dataset=data,
-        eval_dataset=data,
-        out_dir=d / "rl",
-        seed=42,
-        total_rollouts_override=4,
+    with pytest.raises(ValueError, match="group/seed"):
+        run_hf_eval(
+            config_path=base_path,
+            dataset_path=data,
+            out_dir=d / "mismatch",
+            role="student",
+            group="B",
+            adapter_dir=d / "C/adapter",
+        )
+    run_hf_eval(
+        config_path=base_path, dataset_path=data, out_dir=d / "U", role="student", group="U"
     )
-    assert (d / "rl/plasticity.json").is_file()
+    for group, seed in (("C", 42), ("U", 123)):
+        out = d / f"rl_{group}"
+        run_hf_rlvr(
+            config_path=rl_path,
+            base_config_path=base_path,
+            algorithm="dr_grpo",
+            init_group=group,
+            init_adapter_dir=d / "C/adapter" if group == "C" else None,
+            pre_predictions=d / group / "predictions.jsonl",
+            export_config_dir=None,
+            rlvr_dataset=data,
+            eval_dataset=data,
+            out_dir=out,
+            seed=seed,
+            total_rollouts_override=4,
+        )
+        assert (out / "plasticity.json").is_file()
+        record = yaml.safe_load((out / "run.yaml").read_text(encoding="utf-8"))
+        assert record["rlvr"]["mean_kl_first"] == pytest.approx(0.0, abs=1e-5)
+        assert json.loads((out / "adapter/adapter_config.json").read_text())["lora_dropout"] == 0.0
+        reload_dir = d / f"reloaded_{group}"
+        run_hf_eval(
+            config_path=base_path,
+            dataset_path=data,
+            out_dir=reload_dir,
+            role="student",
+            group=group,
+            seed=seed,
+            adapter_dir=out / "adapter",
+        )
+        for key in ("raw_output", "output_tokens", "is_truncated"):
+            assert (
+                read_jsonl(reload_dir / "predictions.jsonl")[0][key]
+                == read_jsonl(out / "predictions.jsonl")[0][key]
+            )
 
 
 @pytest.mark.parametrize("loss_type", ["sft", "forward_kl", "reverse_kl", "jsd"])

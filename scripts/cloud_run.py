@@ -11,11 +11,13 @@ import subprocess
 import sys
 from importlib.metadata import version
 from pathlib import Path
+from uuid import uuid4
 
 import yaml
 
 from scripts.aggregate_cost_ledger import aggregate_costs
 from scripts.build_runs_manifest import build_manifest
+from scripts.check_repo import frozen_checksums
 from src.common.io_utils import read_jsonl, sha256_file
 from src.eval.build_paper_tables import build_tables_from_manifest
 from src.eval.plot_paper_figures import render_figures
@@ -32,7 +34,14 @@ RL = Path("configs/rlvr_drgrpo_template.yaml")
 
 
 def fingerprint():
-    files = [BASE, RL, DATA / "manifest.json", Path("requirements-cloud.txt")]
+    files = [
+        BASE,
+        RL,
+        DATA / "manifest.json",
+        Path("requirements-cloud.txt"),
+        Path("requirements.txt"),
+        Path(__file__),
+    ]
     # Command arguments are recorded separately. Formatting a table must not invalidate training.
     reporting = {"plot_paper_figures.py", "build_paper_tables.py", "stats.py"}
     files += sorted(p for p in Path("src").rglob("*.py") if p.name not in reporting)
@@ -41,12 +50,7 @@ def fingerprint():
 
 
 def check_data():
-    files = json.loads((DATA / "manifest.json").read_text(encoding="utf-8"))["files"]
-    if len(files) != 7:
-        raise ValueError("Expected seven frozen data files")
-    for item in files:
-        if sha256_file(Path(item["path"])) != item["sha256"]:
-            raise ValueError(f"Frozen dataset changed: {item['path']}")
+    frozen_checksums(Path("."), "synth_v3")
     print("PASS: synth_v3 checksums")
 
 
@@ -65,10 +69,39 @@ def run_step(label, module, args, artifacts, *, require=False):
             raise RuntimeError(
                 f"Changed inputs or outputs: {label}. Use a fresh project directory."
             )
+        (OUT / ".pending" / marker.name).unlink(missing_ok=True)
         print("Verified", label, flush=True)
         return
     if require:
         raise RuntimeError(f"Missing successful prerequisite: {label}")
+    # Only a matching pending job may archive its partial outputs on retry.
+    # Unowned paths, completed jobs and changed inputs are never overwritten.
+    pending = OUT / ".pending" / (label + ".json")
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    expected = dict(info, artifacts=[p.as_posix() for p in artifacts])
+    targets = [OUT / label] if (OUT / label / "run.yaml") in artifacts else artifacts
+    existing = [
+        p
+        for p in targets
+        if p.is_symlink() or (p.exists() and (not p.is_dir() or any(p.iterdir())))
+    ]
+    if any(p.is_symlink() for p in existing):
+        raise ValueError("Refusing to reuse linked output")
+    if pending.exists():
+        if json.loads(pending.read_text(encoding="utf-8")) != expected:
+            raise RuntimeError(f"Changed interrupted job: {label}")
+        if existing:
+            archive = OUT.parent / "interrupted" / f"{label}-{uuid4().hex}"
+            archive.mkdir(parents=True)
+            for path in existing:
+                path.rename(archive / path.name)
+            print("Archived partial artifacts", archive, flush=True)
+    else:
+        if existing:
+            raise FileExistsError(f"Refusing to overwrite unowned artifacts: {existing}")
+        tmp = pending.with_suffix(".tmp")
+        tmp.write_text(json.dumps(expected, indent=2), encoding="utf-8")
+        tmp.replace(pending)
     print("Starting", label, flush=True)
     subprocess.run(cmd, check=True)
     if any(not p.is_file() or not p.stat().st_size for p in artifacts):
@@ -77,6 +110,7 @@ def run_step(label, module, args, artifacts, *, require=False):
     tmp = marker.with_suffix(".tmp")
     tmp.write_text(json.dumps(dict(info, outputs=signature(artifacts)), indent=2), encoding="utf-8")
     tmp.replace(marker)
+    pending.unlink()
 
 
 def execute(phase):
@@ -94,6 +128,17 @@ def execute(phase):
     test = DATA / "test.jsonl"
     train = DATA / "train.jsonl"
     cfg = yaml.safe_load(BASE.read_text(encoding="utf-8"))
+    rl_cfg = yaml.safe_load(RL.read_text(encoding="utf-8"))
+    seeds_all = cfg["seeds"]["preregistered_main"]
+    if (
+        seeds_all != [42, 123, 2026]
+        or cfg["seeds"]["pilot_seed"] != 42
+        or rl_cfg["seeds"] != seeds_all
+        or rl_cfg["init_routes"] != ["U", *GROUPS]
+        or rl_cfg["algorithm"] != "dr_grpo"
+        or Path(cfg["paths"]["frozen_data_dir"]) != DATA
+    ):
+        raise ValueError("Cloud protocol and preregistered configuration disagree")
     target = cfg["distillation"]["target_supervised_tokens"]
     prior = phase != "pilot"
     vocab = TABLE / "vocab.json"
@@ -296,24 +341,35 @@ def execute(phase):
             )
         for group, src in sources.items():
             rlvr(f"s2_{group}_{seed}", group, seed, src, require=prior)
-    if phase == "ablation":
+    verify_extensions = phase == "report"
+
+    def completed_suite(prefix, size):
+        count = len(list((OUT / ".done").glob(prefix + "*.json")))
+        if count not in (0, size) or any((OUT / ".pending").glob(prefix + "*.json")):
+            raise RuntimeError(f"Partial supplementary suite: {prefix} {count}/{size}")
+        return count == size
+
+    if phase == "ablation" or (verify_extensions and completed_suite("ablation_", 4)):
         for group in ("B_div", "C"):
             for loss in ("reverse_kl", "jsd"):
                 traj = OUT / "trajectories/B_div_42.jsonl" if group == "B_div" else None
-                distill(f"ablation_{group}_{loss}", group, 42, loss, traj)
-    if phase == "public":
+                distill(
+                    f"ablation_{group}_{loss}", group, 42, loss, traj, require=verify_extensions
+                )
+    if phase == "public" or (verify_extensions and completed_suite("pub_", 51)):
         paths = [PUBLIC / f"{b}.jsonl" for b in BENCHMARKS]
         run_step(
             "public_data",
             "src.data.load_public",
             ["--benchmark", "all", "--svamp-split", "train+test", "--out-dir", PUBLIC],
             paths,
+            require=verify_extensions,
         )
         for data, expected in zip(paths, [1319, 1000, 768], strict=True):
             if len(read_jsonl(data)) != expected:
                 raise ValueError(f"Check dataset version and parsing: {data}")
             for group in ("U", "T"):
-                evaluate(f"pub_{data.stem}_{group}", group, data)
+                evaluate(f"pub_{data.stem}_{group}", group, data, require=verify_extensions)
             for seed in seeds:
                 for group in GROUPS:
                     evaluate(
@@ -322,16 +378,23 @@ def execute(phase):
                         data,
                         seed,
                         OUT / f"s1_{group}_{seed}/adapter",
+                        require=verify_extensions,
                     )
     if phase == "report":
         report()
 
 
 def report():
-    for prefix, expected in [("pub_", 51), ("ablation_", 4)]:
-        count = len(list((OUT / ".done").glob(f"{prefix}*.json")))
-        if count not in (0, expected):
-            raise RuntimeError(f"Partial supplementary suite: {prefix} {count}/{expected}")
+    markers = {p.stem for p in (OUT / ".done").glob("*.json")}
+    verified = set()
+    for marker in (OUT / ".done").glob("*.json"):
+        verified.update(json.loads(marker.read_text(encoding="utf-8"))["outputs"])
+    for cost in OUT.rglob("*cost.csv"):
+        if cost.as_posix() not in verified:
+            raise RuntimeError(f"Unverified cost file: {cost}")
+    for config in OUT.rglob("run.yaml"):
+        if config.parent.name not in markers or config.parent.parent != OUT:
+            raise RuntimeError(f"Unverified result in cloud outputs: {config}")
     manifest = build_manifest(OUT)
     routes = manifest["routes"]
     if set(routes) != {"U", "T", *GROUPS}:
@@ -399,6 +462,8 @@ def write_supplement():
             stats = []
             for col in zip(*by_seed.values(), strict=True):
                 vals = [v for v in col if v is not None]
+                if vals and len(vals) != len(by_seed):
+                    raise ValueError(f"Partially missing supplementary metric: {key}")
                 stats += [
                     statistics.mean(vals) if vals else None,
                     statistics.stdev(vals) if len(vals) > 1 else None,

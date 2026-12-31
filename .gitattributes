@@ -1,0 +1,3 @@
+*.sh text eol=lf
+data/frozen/**/*.jsonl text eol=lf
+data/frozen/**/manifest.json text eol=lf
